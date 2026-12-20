@@ -8,5 +8,5 @@
     "test": "cargo test --manifest-path src-tauri/Cargo.toml"
   },
   "author": "Inerthel",
-  "license": "MIT"
+  "license": "SEE LICENSE IN LICENSE"
 }

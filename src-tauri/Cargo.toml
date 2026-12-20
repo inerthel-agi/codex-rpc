@@ -3,7 +3,7 @@ name = "codex_rich_presence_tray"
 version = "0.6.1"
 description = "Codex RPC"
 authors = ["Inerthel"]
-license = "MIT"
+license-file = "../LICENSE"
 edition = "2021"
 
 [profile.release]

@@ -87,7 +87,7 @@ The settings window saves every option above. Settings are stored in `%LOCALAPPD
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT with the No Claude condition](LICENSE).
 
 The interface embeds the [Geist](https://github.com/vercel/geist-font) font under the SIL Open Font License 1.1; see [`src-tauri/ui/fonts/OFL.txt`](src-tauri/ui/fonts/OFL.txt).
 

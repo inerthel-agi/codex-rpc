@@ -7,11 +7,11 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(windows)]
@@ -23,13 +23,18 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 use windows::{
-    core::PWSTR,
+    core::{PCWSTR, PWSTR},
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
                 TH32CS_SNAPPROCESS,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Pipes::PeekNamedPipe,
             Threading::{
@@ -46,6 +51,10 @@ const UI_REFRESH_INTERVAL_MS: u64 = 500;
 const CODEX_METADATA_REFRESH_MS: u64 = 2000;
 const IPC_RETRY_MS: u64 = 10_000;
 const IPC_READ_TIMEOUT_MS: u64 = 5000;
+/// For all the pipes together: quitting waits for this thread.
+const IPC_CONNECT_TIMEOUT_MS: u64 = 10_000;
+/// Frames read while waiting for one message, pings included.
+const IPC_MAX_FRAMES: usize = 16;
 const RPC_REFRESH_INTERVAL_MS: u64 = 15_000;
 const IDLE_GRACE_MS: u64 = 10_000;
 const LOCAL_USAGE_REFRESH_MS: u64 = 60_000;
@@ -54,13 +63,13 @@ const ACTIVITY_PLAYING: u8 = 0;
 const ACTIVITY_LISTENING: u8 = 2;
 const ACTIVITY_WATCHING: u8 = 3;
 const ACTIVITY_COMPETING: u8 = 5;
-static LAST_LOCAL_USAGE_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_LOCAL_USAGE_REFRESH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 static ACCOUNT_USAGE_CACHE: std::sync::OnceLock<std::sync::Mutex<AccountUsageCache>> =
     std::sync::OnceLock::new();
 
 #[derive(Default)]
 struct AccountUsageCache {
-    checked_at_ms: u64,
+    checked_at: Option<Instant>,
     usage: Option<CodexUsage>,
 }
 
@@ -256,7 +265,7 @@ struct ProcessEntry {
 #[derive(Default)]
 struct StateMachine {
     last_non_idle: Option<DetectionResult>,
-    last_non_idle_at_ms: u64,
+    last_non_idle_at: Option<Instant>,
     last_emitted: DetectionResult,
     anchor_start_ms: Option<u64>,
 }
@@ -274,21 +283,26 @@ pub fn run(stop: Arc<AtomicBool>, settings_path: Option<PathBuf>, status_path: O
 
     let mut machine = StateMachine::default();
     let mut ipc: Option<DiscordIpc> = None;
-    let mut next_ipc_attempt_at = 0;
+    let mut last_ipc_failure_at: Option<Instant> = None;
     let mut last_key = String::new();
     let mut last_status_line: Option<String> = None;
-    let mut last_rpc_refresh_at = 0;
-    let mut settings_modified = modified_ms(&settings_path);
-    let mut settings = read_rpc_settings(&settings_path);
+    let mut last_rpc_refresh_at: Option<Instant> = None;
+    // None until the file was read once; a file that does not exist counts as read.
+    let mut settings_modified: Option<Option<u64>> = None;
+    let mut settings = RpcSettings::default();
     let mut result = detect(&mut machine, idle_grace_ms);
-    let mut last_scan_at = now_ms();
+    let mut last_scan_at = Some(Instant::now());
     let mut last_metadata_refresh_at = last_scan_at;
 
     while !stop.load(Ordering::SeqCst) {
-        if modified_ms(&settings_path) != settings_modified {
-            settings_modified = modified_ms(&settings_path);
-            settings = read_rpc_settings(&settings_path);
-            last_key.clear();
+        let modified = modified_ms(&settings_path);
+        if settings_modified != Some(modified) {
+            // A locked file keeps the previous settings and is read again at the next turn.
+            if let Ok(fresh) = read_rpc_settings(&settings_path) {
+                settings = fresh;
+                settings_modified = Some(modified);
+                last_key.clear();
+            }
         }
 
         if RECONNECT_REQUESTED.swap(false, Ordering::SeqCst) {
@@ -296,42 +310,42 @@ pub fn run(stop: Arc<AtomicBool>, settings_path: Option<PathBuf>, status_path: O
                 let _ = client.clear_activity();
             }
             ipc = None;
-            next_ipc_attempt_at = 0;
+            last_ipc_failure_at = None;
             last_key.clear();
         }
 
-        if ipc.is_none() && now_ms() >= next_ipc_attempt_at {
+        if ipc.is_none() && is_due(last_ipc_failure_at, IPC_RETRY_MS) {
             ipc = DiscordIpc::connect(&client_id).ok();
             if ipc.is_some() {
                 last_key.clear();
             } else {
-                next_ipc_attempt_at = now_ms() + IPC_RETRY_MS;
+                last_ipc_failure_at = Some(Instant::now());
             }
         }
 
-        let now = now_ms();
-        if now.saturating_sub(last_scan_at) >= scan_interval_ms {
+        // Detection and Discord calls can take seconds: each interval starts when they end.
+        if is_due(last_scan_at, scan_interval_ms) {
             result = detect(&mut machine, idle_grace_ms);
-            last_scan_at = now;
-            last_metadata_refresh_at = now;
-        } else if now.saturating_sub(last_metadata_refresh_at) >= CODEX_METADATA_REFRESH_MS {
+            last_scan_at = Some(Instant::now());
+            last_metadata_refresh_at = last_scan_at;
+        } else if is_due(last_metadata_refresh_at, CODEX_METADATA_REFRESH_MS) {
             refresh_codex_metadata(&mut result);
-            last_metadata_refresh_at = now;
+            last_metadata_refresh_at = Some(Instant::now());
         }
 
         let mut display_result = result.clone();
-        let presence = presence_state(&display_result, &settings, now);
+        let presence = presence_state(&display_result, &settings, now_ms());
         // Status line keeps unfiltered usage: the show_* flags only gate what is
         // published to Discord, not what the tray popup displays locally.
         let status_line = format_status_line(
             &display_result,
-            &settings,
             ipc.as_ref().and_then(|client| client.username.as_deref()),
             presence,
         );
         filter_usage(&mut display_result, &settings);
-        if last_status_line.as_deref() != Some(status_line.as_str()) {
-            write_status(&status_path, &status_line);
+        if last_status_line.as_deref() != Some(status_line.as_str())
+            && write_status(&status_path, &status_line).is_ok()
+        {
             last_status_line = Some(status_line);
         }
 
@@ -339,8 +353,7 @@ pub fn run(stop: Arc<AtomicBool>, settings_path: Option<PathBuf>, status_path: O
             Presence::Live => presence_key(&display_result, &settings),
             hidden => hidden.as_str().to_string(),
         };
-        let should_refresh_rpc = now.saturating_sub(last_rpc_refresh_at) >= RPC_REFRESH_INTERVAL_MS;
-        if key != last_key || should_refresh_rpc {
+        if key != last_key || is_due(last_rpc_refresh_at, RPC_REFRESH_INTERVAL_MS) {
             if let Some(client) = ipc.as_mut() {
                 let activity = (presence == Presence::Live)
                     .then(|| build_activity(&display_result, &settings))
@@ -352,12 +365,12 @@ pub fn run(stop: Arc<AtomicBool>, settings_path: Option<PathBuf>, status_path: O
 
                 if sent.is_ok() {
                     last_key = key;
-                    last_rpc_refresh_at = now;
+                    last_rpc_refresh_at = Some(Instant::now());
                 } else {
                     ipc = None;
-                    next_ipc_attempt_at = now + IPC_RETRY_MS;
+                    last_ipc_failure_at = Some(Instant::now());
                     last_key.clear();
-                    last_rpc_refresh_at = 0;
+                    last_rpc_refresh_at = None;
                 }
             }
         }
@@ -433,7 +446,6 @@ fn refresh_codex_metadata(result: &mut DetectionResult) {
 
 impl StateMachine {
     fn step(&mut self, result: DetectionResult, idle_grace_ms: u64) -> DetectionResult {
-        let now = now_ms();
         if result.state != PresenceState::Idle {
             if self.anchor_start_ms.is_none() || self.last_emitted.state == PresenceState::Idle {
                 self.anchor_start_ms = result.started_at_ms;
@@ -444,13 +456,13 @@ impl StateMachine {
             let mut merged = result;
             merged.started_at_ms = self.anchor_start_ms;
             self.last_non_idle = Some(merged.clone());
-            self.last_non_idle_at_ms = now;
+            self.last_non_idle_at = Some(Instant::now());
             self.last_emitted = merged.clone();
             return merged;
         }
 
         if let Some(last) = &self.last_non_idle {
-            if now.saturating_sub(self.last_non_idle_at_ms) < idle_grace_ms {
+            if !is_due(self.last_non_idle_at, idle_grace_ms) {
                 return last.clone();
             }
         }
@@ -822,6 +834,7 @@ fn render_state_template(result: &DetectionResult, settings: &RpcSettings) -> Op
             "{credits}",
             usage
                 .and_then(|u| u.credits_remaining)
+                .filter(|c| c.round() > 0.0)
                 .map(|c| c.round().to_string()),
         ),
         (
@@ -971,7 +984,6 @@ fn plan_label(plan: &str) -> String {
 
 fn format_status_line(
     result: &DetectionResult,
-    settings: &RpcSettings,
     discord_user: Option<&str>,
     presence: Presence,
 ) -> String {
@@ -991,22 +1003,19 @@ fn format_status_line(
         .as_ref()
         .and_then(|cfg| cfg.effort.as_deref())
         .and_then(format_effort);
-    let speed = settings
-        .show_fast_mode
-        .then(|| {
-            format_speed(
-                result
-                    .codex
-                    .as_ref()
-                    .and_then(|cfg| cfg.service_tier.as_deref()),
-            )
-        })
-        .flatten();
+    let speed = format_speed(
+        result
+            .codex
+            .as_ref()
+            .and_then(|cfg| cfg.service_tier.as_deref()),
+    );
+    // `|` separates the fields of this line.
     let model_line = [model, effort, speed]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
-        .join(" - ");
+        .join(" - ")
+        .replace('|', "/");
     let usage_line = format_usage(result.usage.as_ref()).unwrap_or_default();
     let discord = match discord_user {
         Some(user) => format!("Discord: Connected ({user})"),
@@ -1016,7 +1025,8 @@ fn format_status_line(
         .usage
         .as_ref()
         .and_then(|usage| usage.plan_type.as_deref())
-        .unwrap_or("");
+        .unwrap_or("")
+        .replace('|', "/");
     let resets = format_resets(result.usage.as_ref());
     let since = result
         .started_at_ms
@@ -1077,14 +1087,15 @@ fn format_usage(usage: Option<&CodexUsage>) -> Option<String> {
     }
 }
 
-fn read_rpc_settings(path: &Path) -> RpcSettings {
+fn read_rpc_settings(path: &Path) -> std::io::Result<RpcSettings> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(_) => return RpcSettings::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(RpcSettings::default()),
+        Err(err) => return Err(err),
     };
-    normalize_settings(
+    Ok(normalize_settings(
         serde_json::from_str::<RpcSettings>(raw.trim_start_matches('\u{feff}')).unwrap_or_default(),
-    )
+    ))
 }
 
 pub(crate) fn normalize_settings(mut settings: RpcSettings) -> RpcSettings {
@@ -1177,11 +1188,14 @@ fn read_codex_config(project_cwd: Option<&str>) -> Option<CodexConfig> {
 
 fn parse_codex_config(raw: &str, project_cwd: Option<&str>) -> CodexConfig {
     let mut cfg = CodexConfig::default();
-    let project_cwd = project_cwd.map(normalize_project_path);
+    // A Desktop conversation without a project has an empty folder.
+    let project_cwd = project_cwd
+        .filter(|cwd| !cwd.is_empty())
+        .map(normalize_project_path);
     let mut in_top_level = true;
     let mut in_matching_project = false;
 
-    for line in raw.lines() {
+    for line in raw.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             in_top_level = false;
@@ -1209,14 +1223,9 @@ fn parse_codex_config(raw: &str, project_cwd: Option<&str>) -> CodexConfig {
 }
 
 fn extract_project_section_path(line: &str) -> Option<String> {
-    let value = line.strip_prefix("[projects.")?.strip_suffix(']')?.trim();
-    if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].to_string());
-    }
-    if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].replace("\\\"", "\""));
-    }
-    None
+    let (path, rest) = parse_toml_string(line.strip_prefix("[projects.")?.trim_start())?;
+    // Only a comment can follow the bracket.
+    rest.trim_start().starts_with(']').then_some(path)
 }
 
 const ROLLOUT_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -1465,11 +1474,13 @@ impl DesktopProjects {
         };
         // One row per signed-in account; the one on screen wins.
         let owner = json("electron-renderer-content-owner");
-        let owner = owner.as_str();
         let selected = rows
             .iter()
-            .filter(|(key, _)| key.starts_with("electron-owner-value:selected-project:"))
-            .max_by_key(|(key, _)| owner.is_some_and(|owner| key.ends_with(owner)))
+            .filter_map(|(key, value)| {
+                let account = key.strip_prefix("electron-owner-value:selected-project:")?;
+                Some((account, value))
+            })
+            .max_by_key(|(account, _)| owner.as_str() == Some(*account))
             .and_then(|(_, value)| serde_json::from_str::<Value>(value).ok())
             .and_then(|value| value["projectId"].as_str().map(str::to_string));
         Self {
@@ -1504,16 +1515,28 @@ impl DesktopProjects {
     }
 }
 
+type DesktopStamp = (u64, Option<u64>, u64);
+
+/// Changes with the database at `path`. SQLite puts new rows in the `-wal` file
+/// and leaves the database itself alone until a checkpoint.
+fn desktop_stamp(path: &Path) -> Option<DesktopStamp> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    let wal_size = fs::metadata(&wal).map_or(0, |meta| meta.len());
+    Some((modified_ms(path)?, modified_ms(&wal), wal_size))
+}
+
 fn desktop_projects() -> Option<Arc<DesktopProjects>> {
-    static CACHE: std::sync::Mutex<Option<(u64, Arc<DesktopProjects>)>> =
+    static CACHE: std::sync::Mutex<Option<(DesktopStamp, Arc<DesktopProjects>)>> =
         std::sync::Mutex::new(None);
     let path = home_dir().join(".codex").join(".codex-global-state.sqlite");
-    let mtime = modified_ms(&path)?;
+    let stamp = desktop_stamp(&path)?;
     let mut cache = CACHE.lock().ok()?;
-    if cache.as_ref().is_none_or(|(seen, _)| *seen != mtime) {
+    if cache.as_ref().is_none_or(|(seen, _)| *seen != stamp) {
         // A failed read keeps the previous answer and tries again at the next poll.
         if let Some(rows) = read_desktop_settings(&path) {
-            *cache = Some((mtime, Arc::new(DesktopProjects::parse(&rows))));
+            *cache = Some((stamp, Arc::new(DesktopProjects::parse(&rows))));
         }
     }
     cache.as_ref().map(|(_, projects)| projects.clone())
@@ -1583,6 +1606,9 @@ fn desktop_route() -> Option<(u64, String)> {
         let Ok(mut handle) = File::open(&file) else {
             continue;
         };
+        if handle.metadata().is_ok_and(|meta| meta.len() < offset) {
+            offset = 0;
+        }
         if handle.seek(SeekFrom::Start(offset)).is_err() {
             continue;
         }
@@ -1619,6 +1645,9 @@ fn project_on_screen(
         return known.selected.as_deref().and_then(|id| known.project(id));
     };
     let thread = thread.split(['/', '?', '#']).next().unwrap_or(thread);
+    if thread.is_empty() {
+        return None;
+    }
     match known.thread_project(thread) {
         Some(project) => project,
         // Such as a CLI thread opened in Desktop: the folder it was started in.
@@ -1629,7 +1658,8 @@ fn project_on_screen(
 /// Folder of a thread seen in the rollouts of the last day.
 fn scanned_thread_cwd(thread: &str) -> Option<String> {
     let scans = ROLLOUT_SCANS.get()?.lock().ok()?;
-    let file = format!("{thread}.jsonl");
+    // rollout-<time>-<thread>.jsonl
+    let file = format!("-{thread}.jsonl");
     let (_, scan) = scans
         .iter()
         .find(|(path, _)| path.to_string_lossy().ends_with(&file))?;
@@ -1674,7 +1704,8 @@ fn parse_utc_timestamp_ms(ts: &str) -> Option<u64> {
     let ts = ts.strip_suffix('Z')?;
     let (date, time) = ts.split_once('T')?;
     let mut d = date.splitn(3, '-');
-    let year: i64 = d.next()?.parse().ok()?;
+    // An `i32` year keeps the day count below far from overflowing.
+    let year = i64::from(d.next()?.parse::<i32>().ok()?);
     let month: i64 = d.next()?.parse().ok()?;
     let day: i64 = d.next()?.parse().ok()?;
     let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
@@ -1682,6 +1713,15 @@ fn parse_utc_timestamp_ms(ts: &str) -> Option<u64> {
     let hour: i64 = t.next()?.parse().ok()?;
     let min: i64 = t.next()?.parse().ok()?;
     let sec: i64 = t.next()?.parse().ok()?;
+    let in_range = year >= 1970
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && (0..24).contains(&hour)
+        && (0..60).contains(&min)
+        && (0..=60).contains(&sec);
+    if !in_range || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     let millis: i64 = format!("{frac}000")[..3].parse().ok()?;
     // days-from-civil (Howard Hinnant): days since 1970-01-01 without chrono.
     let y = if month <= 2 { year - 1 } else { year };
@@ -1691,31 +1731,52 @@ fn parse_utc_timestamp_ms(ts: &str) -> Option<u64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    let ms = (days * 86400 + hour * 3600 + min * 60 + sec) * 1000 + millis;
+    let ms = days
+        .checked_mul(86_400_000)?
+        .checked_add((hour * 3600 + min * 60 + sec) * 1000 + millis)?;
     u64::try_from(ms).ok()
 }
 
 fn read_codex_session(state: PresenceState) -> Option<CodexSession> {
-    let (mut session, desktop_thread, active) = current_session(&sessions_dir(), state)?;
-    let route = desktop_route();
-    let follow_desktop = match state {
-        PresenceState::App => true,
-        // With the CLI open too: whichever was used last.
-        PresenceState::Both => desktop_thread || route.as_ref().is_some_and(|(at, _)| *at > active),
-        _ => false,
+    let current = current_session(&sessions_dir(), state);
+    if state == PresenceState::Cli {
+        return current.map(|(session, ..)| session);
+    }
+    session_on_screen(
+        state,
+        current,
+        desktop_route(),
+        desktop_projects().as_deref(),
+    )
+}
+
+/// `current` (see `current_session`) with the project of the page Codex Desktop
+/// shows, unless the CLI was used last. Without a recent thread, the page alone
+/// makes the session.
+fn session_on_screen(
+    state: PresenceState,
+    current: Option<(CodexSession, bool, u64)>,
+    route: Option<(u64, String)>,
+    known: Option<&DesktopProjects>,
+) -> Option<CodexSession> {
+    // With the CLI open too: whichever was used last.
+    let follow_desktop = state == PresenceState::App
+        || current.as_ref().is_none_or(|(_, desktop_thread, active)| {
+            *desktop_thread || route.as_ref().is_some_and(|(at, _)| at > active)
+        });
+    let mut session = match current {
+        Some((session, ..)) => session,
+        None => CodexSession {
+            cwd: String::new(),
+            repo_name: String::new(),
+            last_activity_ms: route.as_ref()?.0,
+        },
     };
-    if follow_desktop {
-        if let Some(known) = desktop_projects() {
-            let route = route.as_ref().map(|(_, route)| route.as_str());
-            match project_on_screen(route, &known, scanned_thread_cwd) {
-                Some((name, root)) => {
-                    session.repo_name = name;
-                    session.cwd = root;
-                }
-                // A conversation without a project shows none.
-                None => session.repo_name.clear(),
-            }
-        }
+    if let Some(known) = known.filter(|_| follow_desktop) {
+        let route = route.as_ref().map(|(_, route)| route.as_str());
+        // A conversation without a project shows none.
+        (session.repo_name, session.cwd) =
+            project_on_screen(route, known, scanned_thread_cwd).unwrap_or_default();
     }
     Some(session)
 }
@@ -1744,21 +1805,66 @@ fn read_codex_usage() -> Option<CodexUsage> {
 fn read_codex_account_usage() -> Option<CodexUsage> {
     let cache =
         ACCOUNT_USAGE_CACHE.get_or_init(|| std::sync::Mutex::new(AccountUsageCache::default()));
-    let now = now_ms();
     {
         let guard = cache.lock().ok()?;
-        if guard.checked_at_ms != 0
-            && now.saturating_sub(guard.checked_at_ms) < ACCOUNT_USAGE_CACHE_MS
-        {
+        if !is_due(guard.checked_at, ACCOUNT_USAGE_CACHE_MS) {
             return guard.usage.clone();
         }
     }
     let usage = read_codex_account_usage_uncached();
     if let Ok(mut guard) = cache.lock() {
-        guard.checked_at_ms = now_ms();
+        guard.checked_at = Some(Instant::now());
         guard.usage = usage.clone();
     }
     usage
+}
+
+/// A `codex` subprocess that dies with everything it started: `codex.cmd` runs
+/// node.exe, which runs codex.exe, and an orphan would count as a CLI session.
+struct Probe {
+    child: std::process::Child,
+    /// None when Windows refuses the job; only `child` is killed then.
+    job: Option<HANDLE>,
+}
+
+impl Probe {
+    fn spawn(mut cmd: std::process::Command) -> std::io::Result<Self> {
+        let child = cmd.creation_flags(0x08000000).spawn()?;
+        // shortcut: a process `child` starts before this line escapes the job, spawn it suspended if that ever happens.
+        let job = kill_on_close_job(&child);
+        Ok(Self { child, job })
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(job) = self.job {
+            close_handle(job);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A job holding `child`, whose processes Windows ends when its handle closes.
+fn kill_on_close_job(child: &std::process::Child) -> Option<HANDLE> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+        let assigned = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+        .and_then(|()| AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())));
+        if assigned.is_err() {
+            close_handle(job);
+            return None;
+        }
+        Some(job)
+    }
 }
 
 fn read_codex_account_usage_uncached() -> Option<CodexUsage> {
@@ -1775,42 +1881,30 @@ fn read_codex_account_usage_uncached() -> Option<CodexUsage> {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(0x08000000);
-        }
-        let Ok(mut child) = cmd.spawn() else {
+        let Ok(mut probe) = Probe::spawn(cmd) else {
             continue;
         };
 
-        if let Some(stdin) = child.stdin.as_mut() {
+        // Stays open until the answer is in: at its end the app-server exits without answering.
+        let mut stdin = probe.child.stdin.take();
+        if let Some(stdin) = stdin.as_mut() {
             let _ = stdin.write_all(INIT_REQUEST);
             let _ = stdin.write_all(INITIALIZED_NOTIFICATION);
             let _ = stdin.write_all(READ_REQUEST);
             let _ = stdin.flush();
         }
 
-        let mut stdout = match child.stdout.take() {
-            Some(pipe) => pipe,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                continue;
-            }
+        let Some(mut stdout) = probe.child.stdout.take() else {
+            continue;
         };
 
-        let started = now_ms();
+        let deadline = Instant::now() + Duration::from_millis(ACCOUNT_USAGE_TIMEOUT_MS);
         let mut buffer = Vec::with_capacity(4096);
         let mut chunk = [0u8; 1024];
         let mut completed_response: Option<String> = None;
-        while now_ms().saturating_sub(started) < ACCOUNT_USAGE_TIMEOUT_MS {
+        while Instant::now() < deadline {
             #[cfg(windows)]
-            if wait_pipe_readable(
-                &stdout,
-                ACCOUNT_USAGE_TIMEOUT_MS.saturating_sub(now_ms().saturating_sub(started)),
-            )
-            .is_err()
-            {
+            if wait_pipe_readable(&stdout, deadline).is_err() {
                 break;
             }
             match stdout.read(&mut chunk) {
@@ -1831,8 +1925,8 @@ fn read_codex_account_usage_uncached() -> Option<CodexUsage> {
                 Err(_) => break,
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(stdin);
+        drop(probe);
 
         if let Some(raw) = completed_response {
             if let Some(usage) = parse_account_usage_response(&raw, now_ms()) {
@@ -1861,12 +1955,15 @@ fn line_is_id_one(line: &str) -> bool {
 }
 
 fn refresh_local_codex_usage() {
-    let now = now_ms();
-    let last = LAST_LOCAL_USAGE_REFRESH_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < LOCAL_USAGE_REFRESH_MS {
-        return;
+    {
+        let Ok(mut last) = LAST_LOCAL_USAGE_REFRESH.lock() else {
+            return;
+        };
+        if !is_due(*last, LOCAL_USAGE_REFRESH_MS) {
+            return;
+        }
+        *last = Some(Instant::now());
     }
-    LAST_LOCAL_USAGE_REFRESH_MS.store(now, Ordering::Relaxed);
 
     for command in codex_command_candidates() {
         if run_codex_command(&command, ["login", "status"]).unwrap_or(false) {
@@ -1881,23 +1978,15 @@ fn run_codex_command<const N: usize>(command: &Path, args: [&str; N]) -> Option<
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let started = now_ms();
+    let mut probe = Probe::spawn(cmd).ok()?;
+    let started = Instant::now();
     loop {
-        match child.try_wait() {
+        match probe.child.try_wait() {
             Ok(Some(status)) => return Some(status.success()),
-            Ok(None) if now_ms().saturating_sub(started) < 2500 => {
+            Ok(None) if started.elapsed() < Duration::from_millis(2500) => {
                 thread::sleep(Duration::from_millis(50));
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Some(false);
-            }
+            _ => return Some(false),
         }
     }
 }
@@ -1970,8 +2059,11 @@ fn parse_account_usage_payload(payload: &Value, observed_at_ms: u64) -> Option<C
         .get("rateLimitsByLimitId")
         .and_then(Value::as_object);
     let codex_entry = by_id.and_then(|map| map.get("codex"));
-    let limits = codex_entry.or_else(|| payload.get("rateLimits"))?;
-    Some(normalize_usage(CodexUsage {
+    let limits = codex_entry
+        .filter(|limits| limits.is_object())
+        .or_else(|| payload.get("rateLimits"))
+        .filter(|limits| limits.is_object())?;
+    normalize_usage(CodexUsage {
         limit_id: limits
             .get("limitId")
             .and_then(Value::as_str)
@@ -1983,10 +2075,11 @@ fn parse_account_usage_payload(payload: &Value, observed_at_ms: u64) -> Option<C
             .get("planType")
             .and_then(Value::as_str)
             .map(str::to_string),
-    }))
+    })
 }
 
-fn parse_usage_line(line: &str, observed_at_ms: u64) -> Option<CodexUsage> {
+/// `file_ms` dates a line that carries no timestamp of its own.
+fn parse_usage_line(line: &str, file_ms: u64) -> Option<CodexUsage> {
     let obj: Value = serde_json::from_str(line).ok()?;
     if obj.get("type").and_then(Value::as_str) != Some("event_msg") {
         return None;
@@ -1995,27 +2088,32 @@ fn parse_usage_line(line: &str, observed_at_ms: u64) -> Option<CodexUsage> {
     if payload.get("type").and_then(Value::as_str) != Some("token_count") {
         return None;
     }
-    let limits = payload.get("rate_limits")?;
-    Some(normalize_usage(CodexUsage {
+    let limits = payload
+        .get("rate_limits")
+        .filter(|limits| limits.is_object())?;
+    let observed_at_ms = obj
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(parse_utc_timestamp_ms)
+        .unwrap_or(file_ms);
+    normalize_usage(CodexUsage {
         limit_id: limits
             .get("limit_id")
             .and_then(Value::as_str)
             .map(str::to_string),
         primary: parse_limit(limits.get("primary"), observed_at_ms),
         secondary: parse_limit(limits.get("secondary"), observed_at_ms),
-        credits_remaining: limits
-            .get("credits")
-            .and_then(|credits| credits.get("remaining").or_else(|| credits.get("balance")))
-            .and_then(Value::as_f64),
+        credits_remaining: parse_credits(limits.get("credits")),
         plan_type: limits
             .get("plan_type")
             .and_then(Value::as_str)
             .map(str::to_string),
-    }))
+    })
 }
 
 // Slots vary by plan: classify windows before applying the visibility switches.
-fn normalize_usage(mut usage: CodexUsage) -> CodexUsage {
+// None when nothing is left to show, so callers go on to the next source.
+fn normalize_usage(mut usage: CodexUsage) -> Option<CodexUsage> {
     let primary = usage.primary.take();
     let secondary = usage.secondary.take();
     for (limit, fallback) in [(primary, 300), (secondary, 10080)] {
@@ -2034,7 +2132,11 @@ fn normalize_usage(mut usage: CodexUsage) -> CodexUsage {
     {
         usage.primary = None;
     }
-    usage
+    let known = usage.primary.is_some()
+        || usage.secondary.is_some()
+        || usage.credits_remaining.is_some()
+        || usage.plan_type.is_some();
+    known.then_some(usage)
 }
 
 fn parse_limit(value: Option<&Value>, observed_at_ms: u64) -> Option<LimitSnapshot> {
@@ -2075,6 +2177,7 @@ fn parse_credits(value: Option<&Value>) -> Option<f64> {
         .get("remaining")
         .or_else(|| credits.get("balance"))
         .and_then(|value| value.as_f64().or_else(|| value.as_str()?.parse().ok()))
+        .filter(|credits| credits.is_finite() && *credits >= 0.0)
 }
 
 fn find_recent_rollout_files(root: &Path, max_age_ms: u64) -> Vec<(PathBuf, u64)> {
@@ -2122,15 +2225,16 @@ fn read_tail_lines(path: &Path, max_bytes: u64) -> Option<Vec<String>> {
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = vec![0; len as usize];
     file.read_exact(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text
+    if offset > 0 {
+        // The first line starts before the buffer.
+        let cut = buf.iter().position(|byte| *byte == b'\n');
+        buf.drain(..cut.map_or(buf.len(), |index| index + 1));
+    }
+    let lines = String::from_utf8_lossy(&buf)
         .lines()
         .filter(|line| !line.is_empty())
         .map(str::to_string)
-        .collect::<Vec<_>>();
-    if offset > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
+        .collect();
     Some(lines)
 }
 
@@ -2152,13 +2256,20 @@ enum IpcConnection {
     File(File),
 }
 
-impl Read for IpcConnection {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl IpcConnection {
+    fn read_exact(&mut self, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
         match self {
             #[cfg(windows)]
             Self::File(file) => {
-                wait_pipe_readable(file, IPC_READ_TIMEOUT_MS)?;
-                file.read(buf)
+                let mut filled = 0;
+                while filled < buf.len() {
+                    wait_pipe_readable(file, deadline)?;
+                    match file.read(&mut buf[filled..])? {
+                        0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                        size => filled += size,
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -2167,9 +2278,8 @@ impl Read for IpcConnection {
 // Named pipes opened as files block forever on read; poll with PeekNamedPipe
 // so a stalled Discord client cannot hang the daemon loop.
 #[cfg(windows)]
-fn wait_pipe_readable(file: &impl AsRawHandle, timeout_ms: u64) -> std::io::Result<()> {
+fn wait_pipe_readable(file: &impl AsRawHandle, deadline: Instant) -> std::io::Result<()> {
     let handle = HANDLE(file.as_raw_handle());
-    let deadline = now_ms() + timeout_ms;
     loop {
         let mut available = 0u32;
         unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }.map_err(
@@ -2178,7 +2288,7 @@ fn wait_pipe_readable(file: &impl AsRawHandle, timeout_ms: u64) -> std::io::Resu
         if available > 0 {
             return Ok(());
         }
-        if now_ms() >= deadline {
+        if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "discord ipc read timeout",
@@ -2205,21 +2315,50 @@ impl Write for IpcConnection {
 }
 
 impl DiscordIpc {
+    /// The first pipe that completes the handshake: another program can hold a
+    /// lower one without answering.
     fn connect(client_id: &str) -> std::io::Result<Self> {
+        let deadline = Instant::now() + Duration::from_millis(IPC_CONNECT_TIMEOUT_MS);
+        let mut error = std::io::Error::new(std::io::ErrorKind::NotFound, "discord ipc");
+        for id in 0..10 {
+            let Ok(connection) = open_discord_ipc(id) else {
+                continue;
+            };
+            match Self::handshake(connection, client_id, deadline.min(ipc_read_deadline())) {
+                Ok(client) => return Ok(client),
+                Err(err) => error = err,
+            }
+        }
+        Err(error)
+    }
+
+    fn handshake(
+        connection: IpcConnection,
+        client_id: &str,
+        deadline: Instant,
+    ) -> std::io::Result<Self> {
         let mut client = Self {
-            connection: connect_discord_ipc()?,
+            connection,
             username: None,
             nonce: 0,
         };
         client.send_frame(0, &json!({ "v": 1, "client_id": client_id }))?;
-        let ready = client.read_frame()?;
-        client.username = ready
+        client.read_ready(deadline)?;
+        Ok(client)
+    }
+
+    fn read_ready(&mut self, deadline: Instant) -> std::io::Result<()> {
+        let ready = self.read_frame(deadline)?;
+        if ready.get("evt").and_then(Value::as_str) != Some("READY") {
+            return Err(std::io::Error::other("discord ipc not ready"));
+        }
+        self.username = ready
             .get("data")
             .and_then(|data| data.get("user"))
             .and_then(|user| user.get("username"))
             .and_then(Value::as_str)
-            .map(|value| sanitize_discord_user(value).unwrap_or_else(|| value.to_string()));
-        Ok(client)
+            .and_then(sanitize_discord_user);
+        Ok(())
     }
 
     fn set_activity(&mut self, activity: Value) -> std::io::Result<()> {
@@ -2249,8 +2388,9 @@ impl DiscordIpc {
     }
 
     fn read_response(&mut self, nonce: &str) -> std::io::Result<()> {
+        let deadline = ipc_read_deadline();
         for _ in 0..4 {
-            let frame = self.read_frame()?;
+            let frame = self.read_frame(deadline)?;
             if frame.get("nonce").and_then(Value::as_str) == Some(nonce) {
                 if frame.get("evt").and_then(Value::as_str) == Some("ERROR") {
                     return Err(std::io::Error::other("discord rpc error"));
@@ -2258,7 +2398,7 @@ impl DiscordIpc {
                 return Ok(());
             }
         }
-        Ok(())
+        Err(std::io::Error::other("discord rpc response missing"))
     }
 
     fn next_nonce(&mut self) -> String {
@@ -2267,18 +2407,21 @@ impl DiscordIpc {
     }
 
     fn send_frame(&mut self, opcode: u32, payload: &Value) -> std::io::Result<()> {
-        let data = serde_json::to_vec(payload)?;
+        self.send_bytes(opcode, &serde_json::to_vec(payload)?)
+    }
+
+    fn send_bytes(&mut self, opcode: u32, data: &[u8]) -> std::io::Result<()> {
         self.connection.write_all(&opcode.to_le_bytes())?;
         self.connection
             .write_all(&(data.len() as u32).to_le_bytes())?;
-        self.connection.write_all(&data)?;
+        self.connection.write_all(data)?;
         self.connection.flush()
     }
 
-    fn read_frame(&mut self) -> std::io::Result<Value> {
-        loop {
+    fn read_frame(&mut self, deadline: Instant) -> std::io::Result<Value> {
+        for _ in 0..IPC_MAX_FRAMES {
             let mut header = [0u8; 8];
-            self.connection.read_exact(&mut header)?;
+            self.connection.read_exact(&mut header, deadline)?;
             let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
             let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
             if len > 1024 * 1024 {
@@ -2288,10 +2431,10 @@ impl DiscordIpc {
                 ));
             }
             let mut payload = vec![0u8; len];
-            self.connection.read_exact(&mut payload)?;
-            let value: Value = serde_json::from_slice(&payload)?;
+            self.connection.read_exact(&mut payload, deadline)?;
+            // Only a message has to be JSON.
             match opcode {
-                1 => return Ok(value),
+                1 => return Ok(serde_json::from_slice(&payload)?),
                 2 => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::ConnectionAborted,
@@ -2299,27 +2442,25 @@ impl DiscordIpc {
                     ));
                 }
                 3 => {
-                    let _ = self.send_frame(4, &value);
+                    let _ = self.send_bytes(4, &payload);
                 }
                 4 => {}
                 _ => {}
             }
         }
+        Err(std::io::Error::other("discord ipc sent no message"))
     }
 }
 
+fn ipc_read_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(IPC_READ_TIMEOUT_MS)
+}
+
 #[cfg(windows)]
-fn connect_discord_ipc() -> std::io::Result<IpcConnection> {
-    for id in 0..10 {
-        let path = format!(r"\\?\pipe\discord-ipc-{id}");
-        if let Ok(candidate) = OpenOptions::new().read(true).write(true).open(path) {
-            return Ok(IpcConnection::File(candidate));
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "discord ipc",
-    ))
+fn open_discord_ipc(id: u8) -> std::io::Result<IpcConnection> {
+    let path = format!(r"\\?\pipe\discord-ipc-{id}");
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    Ok(IpcConnection::File(file))
 }
 
 fn clean_label(value: &str) -> Option<String> {
@@ -2337,27 +2478,37 @@ fn clean_label(value: &str) -> Option<String> {
     }
 }
 
-fn clean_url(value: &str) -> Option<String> {
+pub(crate) fn clean_url(value: &str) -> Option<String> {
     let value = value.trim();
-    if value.starts_with("http://") || value.starts_with("https://") {
-        Some(value.to_string())
-    } else {
-        None
-    }
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))?;
+    // [user@]host[:port]
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    // Discord rejects the whole activity over a button URL longer than 512 bytes.
+    let valid = !host.is_empty()
+        && value.len() <= 512
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control());
+    valid.then(|| value.to_string())
 }
 
 fn clean_status_line(line: &str) -> String {
     line.replace(['\r', '\n'], " ").chars().take(512).collect()
 }
 
-fn write_status(path: &Path, line: &str) {
+fn write_status(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, clean_status_line(line)).is_ok() {
-        let _ = fs::rename(tmp, path);
+    let written = fs::write(&tmp, clean_status_line(line)).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    written
 }
 
 fn clear_status(path: &Path) {
@@ -2377,13 +2528,32 @@ fn normalize_mode(value: &str) -> String {
 fn extract_toml_string(line: &str, key: &str) -> Option<String> {
     let rest = line.strip_prefix(key)?.trim_start();
     let value = rest.strip_prefix('=')?.trim();
-    if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].replace("\\\"", "\""));
-    }
-    if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].to_string());
+    if value.starts_with(['"', '\'']) {
+        return parse_toml_string(value).map(|(value, _)| value);
     }
     Some(value.to_string())
+}
+
+/// The TOML string `text` starts with, and what follows its closing quote.
+fn parse_toml_string(text: &str) -> Option<(String, &str)> {
+    if let Some(literal) = text.strip_prefix('\'') {
+        let (value, rest) = literal.split_once('\'')?;
+        return Some((value.to_string(), rest));
+    }
+    let basic = text.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut chars = basic.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((value, &basic[index + 1..])),
+            '\\' => match chars.next()?.1 {
+                escaped @ ('\\' | '"') => value.push(escaped),
+                other => value.extend(['\\', other]),
+            },
+            _ => value.push(ch),
+        }
+    }
+    None
 }
 
 fn format_model(model: &str) -> Option<String> {
@@ -2521,6 +2691,12 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Whether `interval_ms` went by since `last`; always true without a last time.
+/// Intervals use `Instant`: the wall clock jumps when Windows sets the time.
+fn is_due(last: Option<Instant>, interval_ms: u64) -> bool {
+    last.is_none_or(|at| at.elapsed() >= Duration::from_millis(interval_ms))
 }
 
 fn min_option(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -2664,8 +2840,7 @@ mod tests {
                 show_weekly_usage: false,
                 ..RpcSettings::default()
             };
-            assert!(format_status_line(&result, &settings, None, Presence::Live)
-                .contains("week 89% left"));
+            assert!(format_status_line(&result, None, Presence::Live).contains("week 89% left"));
             filter_usage(&mut result, &settings);
             assert!(result.usage.as_ref().unwrap().secondary.is_none());
             assert!(build_activity(&result, &settings).is_none());
@@ -2702,8 +2877,14 @@ mod tests {
             build_state_line(&result, &settings),
             "GPT-5.5 - High - Fast"
         );
-        assert!(format_status_line(&result, &settings, None, Presence::Live)
+        assert!(format_status_line(&result, None, Presence::Live)
             .starts_with("Codex: CLI|GPT-5.5 - High - Fast|"));
+        // The option only concerns Discord: the tray panel always shows the speed.
+        let hidden = RpcSettings {
+            show_fast_mode: false,
+            ..RpcSettings::default()
+        };
+        assert_eq!(build_state_line(&result, &hidden), "GPT-5.5 - High");
     }
 
     #[test]
@@ -2745,8 +2926,23 @@ service_tier = "fast"
             build_state_line(&result, &settings),
             "GPT-5.5 - High - Standard"
         );
-        assert!(format_status_line(&result, &settings, None, Presence::Live)
+        assert!(format_status_line(&result, None, Presence::Live)
             .starts_with("Codex: Desktop|GPT-5.5 - High - Standard|"));
+    }
+
+    #[test]
+    fn status_line_fields_cannot_contain_the_separator() {
+        let mut result = active_result();
+        let codex = result.codex.as_mut().unwrap();
+        codex.model = Some("gpt|6".into());
+        codex.effort = Some("a|b".into());
+        result.usage.as_mut().unwrap().plan_type = Some("x|y".into());
+        let line = format_status_line(&result, None, Presence::Live);
+        let status = crate::parse_status_line(&line);
+        assert_eq!(status.model_parts, ["Gpt/6", "a/b", "Fast"]);
+        assert_eq!(status.plan, "x/y");
+        assert_eq!(status.presence, "live");
+        assert_eq!(status.project, "codex-rpc");
     }
 
     #[test]
@@ -2757,6 +2953,275 @@ service_tier = "fast"
         );
         assert_eq!(parse_utc_timestamp_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_utc_timestamp_ms("not-a-date"), None);
+    }
+
+    #[test]
+    fn malformed_timestamps_are_rejected_without_a_panic() {
+        assert_eq!(parse_utc_timestamp_ms("1970-01-01T00:00:01.5Z"), Some(1500));
+        for ts in [
+            "2026-07-09T18:00:59.6é4Z",
+            "2026-07-09T18:00:59.é4Z",
+            "1969-12-31T23:59:59Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-01-32T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:61Z",
+            "2147483647-01-01T00:00:00Z",
+            "9223372036854775807-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_utc_timestamp_ms(ts), None, "{ts}");
+        }
+    }
+
+    #[test]
+    fn toml_strings_are_unescaped_and_comments_ignored() {
+        let raw = concat!(
+            "\u{feff}model = \"gpt-5.5\" # the \"default\"\n",
+            "service_tier = 'standard' # literal\n",
+            r#"[projects."C:\\Users\\x"] # home"#,
+            "\n",
+            r#"service_tier = "fast""#,
+            "\n",
+        );
+        let cfg = parse_codex_config(raw, Some(r"C:\Users\x"));
+        assert_eq!(cfg.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(cfg.service_tier.as_deref(), Some("fast"));
+        let elsewhere = parse_codex_config(raw, Some(""));
+        assert_eq!(elsewhere.service_tier.as_deref(), Some("standard"));
+
+        // One pass: the backslash of `\\"` is not an escape for the quote.
+        assert_eq!(
+            parse_toml_string(r#""a\\" # b""#),
+            Some((r"a\".to_string(), " # b\""))
+        );
+        assert_eq!(
+            parse_toml_string(r#""say \"hi\"""#),
+            Some((r#"say "hi""#.to_string(), ""))
+        );
+        assert_eq!(parse_toml_string(r#""open"#), None);
+    }
+
+    #[test]
+    fn empty_usage_reports_do_not_hide_an_older_one() {
+        for limits in [json!(null), json!({}), json!({"primary": null})] {
+            let line = json!({"type": "event_msg",
+                "payload": {"type": "token_count", "rate_limits": limits}});
+            assert!(parse_usage_line(&line.to_string(), 0).is_none());
+            assert!(parse_account_usage_payload(&json!({"rateLimits": limits}), 0).is_none());
+        }
+        // A null entry by id falls back to the general one.
+        let payload =
+            json!({"rateLimitsByLimitId": {"codex": null}, "rateLimits": {"planType": "plus"}});
+        let usage = parse_account_usage_payload(&payload, 0).unwrap();
+        assert_eq!(usage.plan_type.as_deref(), Some("plus"));
+    }
+
+    #[test]
+    fn usage_line_carries_its_own_time_and_credits() {
+        let usage = |timestamp: &str, balance: Value| {
+            let line = json!({"timestamp": timestamp, "type": "event_msg", "payload": {
+                "type": "token_count", "rate_limits": {
+                    "primary": {"used_percent": 5.0, "window_minutes": 10080},
+                    "credits": {"balance": balance}}}});
+            parse_usage_line(&line.to_string(), 42).unwrap()
+        };
+        let dated = usage("2026-07-09T18:00:59.694Z", json!("12.5"));
+        assert_eq!(dated.secondary.unwrap().observed_at_ms, 1_783_620_059_694);
+        assert_eq!(dated.credits_remaining, Some(12.5));
+        assert_eq!(usage("?", json!(1)).secondary.unwrap().observed_at_ms, 42);
+        for bad in [json!("NaN"), json!("inf"), json!(-1)] {
+            assert_eq!(usage("?", bad).credits_remaining, None);
+        }
+    }
+
+    #[test]
+    fn tail_keeps_the_first_whole_line() {
+        let path = std::env::temp_dir().join(format!("codex-rpc-tail-{}", std::process::id()));
+        fs::write(&path, "first\nsecond\nthird\n").unwrap();
+        let tail = |bytes| read_tail_lines(&path, bytes).unwrap();
+        // The 14-byte window starts on the newline after "first".
+        assert_eq!(tail(14), ["second", "third"]);
+        assert_eq!(tail(10), ["third"]);
+        assert_eq!(tail(3), Vec::<String>::new());
+        assert_eq!(tail(100), ["first", "second", "third"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn button_urls_need_a_host_and_a_sane_length() {
+        for url in [
+            "https://a.example",
+            "http://localhost:3000/x?y#z",
+            "https://[::1]/",
+        ] {
+            assert_eq!(clean_url(&format!(" {url} ")).as_deref(), Some(url));
+        }
+        for url in [
+            "https://",
+            "https:///path",
+            "https://?q",
+            "https://:80",
+            "https://user@/",
+            "https://a.example/a b",
+            "https://a.example/\u{7}",
+            "ftp://a.example",
+        ] {
+            assert_eq!(clean_url(url), None, "{url}");
+        }
+        let long = |len: usize| format!("https://a.example/{}", "x".repeat(len - 18));
+        assert!(clean_url(&long(512)).is_some());
+        assert!(clean_url(&long(513)).is_none());
+    }
+
+    #[test]
+    fn unreadable_settings_are_an_error_and_missing_ones_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("codex-rpc-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(read_rpc_settings(&dir.join("missing.json")).is_ok());
+        // Reading a folder fails like a locked file does.
+        assert!(read_rpc_settings(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_status_write_is_reported_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("codex-rpc-status-{}", std::process::id()));
+        let status = dir.join("status.txt");
+        assert!(write_status(&status, "a").is_ok());
+        assert_eq!(fs::read_to_string(&status).unwrap(), "a");
+        // A folder in the way makes the rename fail.
+        let blocked = dir.join("blocked.txt");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(write_status(&blocked, "a").is_err());
+        assert!(!dir.join("blocked.txt.tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_stamp_follows_the_write_ahead_log() {
+        let dir = std::env::temp_dir().join(format!("codex-rpc-stamp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("state.sqlite");
+        assert_eq!(desktop_stamp(&database), None);
+        fs::write(&database, "db").unwrap();
+        let before = desktop_stamp(&database).unwrap();
+        assert_eq!(desktop_stamp(&database), Some(before));
+        fs::write(dir.join("state.sqlite-wal"), "row").unwrap();
+        assert_ne!(desktop_stamp(&database), Some(before));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn intervals_are_due_without_a_last_time() {
+        assert!(is_due(None, u64::MAX));
+        assert!(is_due(Some(Instant::now()), 0));
+        assert!(!is_due(Some(Instant::now()), 60_000));
+    }
+
+    /// `cmd.exe` starts `ping.exe` here, like `codex.cmd` starts node.exe.
+    #[test]
+    fn dropping_a_probe_ends_the_processes_it_started() {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        // `set /p` holds the ping back until the job is in place.
+        cmd.args(["/c", "set /p go=& ping -n 60 127.0.0.1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null());
+        let mut probe = Probe::spawn(cmd).unwrap();
+        assert!(probe.job.is_some());
+        let mut stdin = probe.child.stdin.take().unwrap();
+        stdin.write_all(b"\r\n").unwrap();
+        let shell = probe.child.id();
+        let ping = || {
+            list_process_entries().into_iter().find(|entry| {
+                entry.parent_process_id == shell && entry.name.eq_ignore_ascii_case("ping.exe")
+            })
+        };
+        let wait_for = |running: bool| {
+            let started = Instant::now();
+            while ping().is_some() != running {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(true);
+        drop(probe);
+        wait_for(false);
+    }
+
+    fn frame(opcode: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = opcode.to_le_bytes().to_vec();
+        bytes.extend((payload.len() as u32).to_le_bytes());
+        bytes.extend(payload);
+        bytes
+    }
+
+    /// A client whose pipe holds `frames` and was then closed by Discord.
+    fn client_reading(frames: &[Vec<u8>]) -> DiscordIpc {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&frames.concat()).unwrap();
+        DiscordIpc {
+            connection: IpcConnection::File(std::os::windows::io::OwnedHandle::from(reader).into()),
+            username: None,
+            nonce: 0,
+        }
+    }
+
+    #[test]
+    fn discord_handshake_needs_a_ready_event() {
+        let ready = br#"{"evt":"READY","data":{"user":{"username":"a|b"}}}"#;
+        // A ping before it needs no JSON.
+        let mut client = client_reading(&[frame(3, b"ping"), frame(1, ready)]);
+        client.read_ready(ipc_read_deadline()).unwrap();
+        assert_eq!(client.username.as_deref(), Some("a/b"));
+
+        let unnamed = br#"{"evt":"READY","data":{"user":{"username":"\u200b"}}}"#;
+        let mut client = client_reading(&[frame(1, unnamed)]);
+        client.read_ready(ipc_read_deadline()).unwrap();
+        assert_eq!(client.username, None);
+
+        for bad in [
+            frame(1, br#"{"evt":"ERROR"}"#),
+            frame(2, b"closed"),
+            frame(1, b"{"),
+        ] {
+            assert!(client_reading(&[bad])
+                .read_ready(ipc_read_deadline())
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn discord_response_must_carry_the_nonce() {
+        let other = || frame(1, br#"{"nonce":"other"}"#);
+        let mine = || frame(1, br#"{"nonce":"mine"}"#);
+        assert!(client_reading(&[other(), mine()])
+            .read_response("mine")
+            .is_ok());
+        let failed = frame(1, br#"{"nonce":"mine","evt":"ERROR"}"#);
+        assert!(client_reading(&[failed]).read_response("mine").is_err());
+        let mut late = vec![other(); 4];
+        late.push(mine());
+        assert!(client_reading(&late).read_response("mine").is_err());
+        // Endless pings do not hold the loop.
+        let mut pings = vec![frame(3, b"{}"); IPC_MAX_FRAMES];
+        pings.push(mine());
+        assert!(client_reading(&pings).read_response("mine").is_err());
+    }
+
+    #[test]
+    #[ignore = "Requires a running Discord client"]
+    fn live_discord_handshake() {
+        let client = DiscordIpc::connect(DEFAULT_DISCORD_CLIENT_ID).expect("no handshake");
+        assert!(client.username.is_some());
+    }
+
+    #[test]
+    fn silent_discord_pipe_times_out() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let error = wait_pipe_readable(&reader, Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -2989,6 +3454,72 @@ service_tier = "fast"
             project_on_screen(None, &DesktopProjects::default(), cwd),
             None
         );
+        // No thread at all: never the folder of just any thread.
+        let any = |_: &str| Some("C:/code/any".to_string());
+        assert_eq!(project_on_screen(Some("/local/"), &known, any), None);
+    }
+
+    #[test]
+    fn selected_project_needs_the_exact_account() {
+        let row = |account: &str, id: &str| {
+            (
+                format!("electron-owner-value:selected-project:{account}"),
+                json!({ "projectId": id }).to_string(),
+            )
+        };
+        let owner = ("electron-renderer-content-owner".into(), "\"b\"".into());
+        let rows = [row("b", "mine"), row("a:b", "other"), owner];
+        let known = DesktopProjects::parse(&rows);
+        assert_eq!(known.selected.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn thread_folder_needs_the_whole_thread_id() {
+        let id = format!("7e-{}", std::process::id());
+        let path = std::env::temp_dir().join(format!("rollout-2026-01-01T00-00-00-a{id}.jsonl"));
+        fs::write(
+            &path,
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"C:/code/tool\"}}\n",
+        )
+        .unwrap();
+        scan_rollout(&path).unwrap();
+        assert_eq!(
+            scanned_thread_cwd(&format!("a{id}")).as_deref(),
+            Some("C:/code/tool")
+        );
+        assert_eq!(scanned_thread_cwd(&id), None);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn desktop_page_makes_a_session_without_a_recent_thread() {
+        let known = DesktopProjects {
+            projects: json!({"p1": {"name": "Site", "rootPaths": ["C:/code/site"]}}),
+            assignments: json!({"t-site": {"projectId": "p1"}}),
+            projectless: json!(["t-chat"]),
+            selected: None,
+        };
+        let route = |thread: &str| Some((9_000, format!("/local/{thread}")));
+        for state in [PresenceState::App, PresenceState::Both] {
+            let session = session_on_screen(state, None, route("t-site"), Some(&known)).unwrap();
+            assert_eq!(session.repo_name, "Site");
+            assert_eq!(session.cwd, "C:/code/site");
+            assert_eq!(session.last_activity_ms, 9_000);
+            assert!(session_on_screen(state, None, None, Some(&known)).is_none());
+        }
+
+        let current = |active| {
+            let session = active_result().session.unwrap();
+            Some((session, false, active))
+        };
+        // A conversation without a project shows no name and no folder.
+        let state = PresenceState::Both;
+        let session = session_on_screen(state, current(1), route("t-chat"), Some(&known)).unwrap();
+        assert_eq!((session.repo_name, session.cwd), Default::default());
+        // The CLI was used after the last page change.
+        let session =
+            session_on_screen(state, current(9_999), route("t-chat"), Some(&known)).unwrap();
+        assert_eq!(session.repo_name, "codex-rpc");
     }
 
     #[test]
@@ -3105,10 +3636,7 @@ service_tier = "fast"
             build_details(&active_result(), "playing", true),
             "Using Codex"
         );
-        assert!(
-            format_status_line(&active_result(), &settings, None, Presence::Live)
-                .ends_with("|codex-rpc")
-        );
+        assert!(format_status_line(&active_result(), None, Presence::Live).ends_with("|codex-rpc"));
     }
 
     #[test]
@@ -3180,12 +3708,7 @@ service_tier = "fast"
 
     #[test]
     fn status_line_carries_presence_resets_and_start() {
-        let line = format_status_line(
-            &active_result(),
-            &RpcSettings::default(),
-            Some("me"),
-            Presence::Paused,
-        );
+        let line = format_status_line(&active_result(), Some("me"), Presence::Paused);
         let fields: Vec<&str> = line.split('|').collect();
         assert_eq!(fields[5], "paused");
         assert_eq!(fields[6], format!("week={}", u64::MAX / 2));
@@ -3255,6 +3778,18 @@ service_tier = "fast"
         let mut empty = with_credits(0.0);
         filter_usage(&mut empty, &defaults);
         assert!(!build_state_line(&empty, &defaults).contains("credits"));
+        let template = RpcSettings {
+            custom_state: "{model} · {credits}".into(),
+            ..RpcSettings::default()
+        };
+        assert_eq!(
+            build_state_line(&with_credits(0.4), &template),
+            "GPT-6-Astra"
+        );
+        assert_eq!(
+            build_state_line(&with_credits(12.0), &template),
+            "GPT-6-Astra · 12"
+        );
         let off = RpcSettings {
             show_credits: false,
             ..RpcSettings::default()

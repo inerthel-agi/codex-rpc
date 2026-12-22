@@ -27,3 +27,25 @@ jobs:
 
       - name: Unit tests
         run: cargo test --locked
+
+      - name: Install NSIS
+        working-directory: .
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+
+      # Builds the release executable (cargo build --release --locked) and the installer.
+      - name: Build release and installer
+        working-directory: .
+        run: node scripts/build.js
+
+      # build.js only warns when makensis is missing, so check the installer exists.
+      - name: Check installer
+        working-directory: .
+        shell: pwsh
+        run: |
+          if (-not (Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' -ErrorAction SilentlyContinue)) {
+            throw 'The NSIS installer was not produced.'
+          }

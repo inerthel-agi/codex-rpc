@@ -119,8 +119,11 @@ export component Btn inherits Rectangle {
     opacity: !enabled ? 0.4 : primary && press.pressed ? 0.75 : primary && press.hovered ? 0.85 : 1;
     accessible-role: button;
     accessible-label: root.text;
+    accessible-enabled: root.enabled;
     accessible-action-default => {
-        root.clicked();
+        if (root.enabled) {
+            root.clicked();
+        }
     }
     animate background, border-color, opacity { duration: Theme.fast; }
     label := Text {
@@ -139,28 +142,23 @@ export component Btn inherits Rectangle {
     }
 }
 
-export component Toggle inherits Rectangle {
+// Only the drawing of a switch, for a row that takes the click and the focus itself.
+export component ToggleFace inherits Rectangle {
     in-out property <bool> checked;
-    in property <string> label;
-    callback toggled();
+    in property <bool> hovered;
+    in property <bool> pressed;
+    in property <bool> focused;
     width: 30px;
     height: 18px;
     border-radius: 9px;
-    background: checked ? Theme.accent : press.hovered ? Theme.press : Theme.track;
-    border-width: press.focused ? 1px : 0;
+    background: checked ? Theme.accent : root.hovered ? Theme.press : Theme.track;
+    border-width: root.focused ? 1px : 0;
     border-color: Theme.muted;
-    accessible-role: switch;
-    accessible-label: root.label;
-    accessible-checkable: true;
-    accessible-checked: root.checked;
-    accessible-action-default => {
-        press.clicked();
-    }
     animate background { duration: Theme.fast; }
     // The knob stretches while pressed, then slides.
     Rectangle {
         y: 2px;
-        width: press.pressed ? 18px : 14px;
+        width: root.pressed ? 18px : 14px;
         x: root.checked ? root.width - self.width - 2px : 2px;
         height: 14px;
         border-radius: 7px;
@@ -170,6 +168,21 @@ export component Toggle inherits Rectangle {
             easing: ease-out;
         }
         animate background { duration: Theme.fast; }
+    }
+}
+
+export component Toggle inherits ToggleFace {
+    in property <string> label;
+    callback toggled();
+    hovered: press.hovered;
+    pressed: press.pressed;
+    focused: press.focused;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        press.clicked();
     }
 
     press := Pressable {
@@ -196,10 +209,13 @@ export component Chip inherits Rectangle {
     opacity: enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: root.text;
+    accessible-enabled: root.enabled;
     accessible-checkable: root.toggle;
     accessible-checked: root.checked;
     accessible-action-default => {
-        press.clicked();
+        if (root.enabled) {
+            press.clicked();
+        }
     }
     animate background, border-color, width { duration: Theme.fast; }
     row := HorizontalLayout {
@@ -283,6 +299,7 @@ export component Field inherits Rectangle {
                 vertical-alignment: center;
                 accessible-label: root.label;
                 edited => {
+                    root.keep-text-in-view();
                     root.edited();
                 }
                 // Keep the caret visible when the text is wider than the field.
@@ -292,9 +309,15 @@ export component Field inherits Rectangle {
                     } else if (position.x + self.x > view.width - 2px) {
                         self.x = view.width - position.x - 2px;
                     }
+                    root.keep-text-in-view();
                 }
             }
         }
+    }
+
+    // The text scrolls between its own end and the left edge, never past either.
+    function keep-text-in-view() {
+        input.x = max(min(0px, view.width - input.preferred-width - 2px), min(0px, input.x));
     }
 }
 
@@ -302,7 +325,7 @@ export component Field inherits Rectangle {
 export component Segmented inherits Rectangle {
     in property <[string]> options;
     in property <length> item-width: 62px;
-    in-out property <int> index;
+    in property <int> index;
     callback selected(int);
     height: 28px;
     width: root.options.length * (root.item-width + 2px) + 4px;
@@ -348,7 +371,6 @@ export component Segmented inherits Rectangle {
 
         press := Pressable {
             clicked => {
-                root.index = i;
                 root.selected(i);
             }
         }

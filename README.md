@@ -6,7 +6,7 @@ Codex RPC shows local Codex activity and account usage in a Windows tray app and
 
 - Windows with a running Discord desktop client.
 - Source builds: Node.js 22, Rust/Cargo, Visual Studio 2022 Build Tools with MSVC v143, and the Windows SDK. The installer also needs NSIS (`makensis`).
-- TODO: Document the minimum supported Windows and Rust versions.
+- Windows 10 or later, and Rust 1.95 or later (the highest `rust-version` of the locked dependencies, `slint` 1.19).
 
 ## Install
 
@@ -28,7 +28,7 @@ npm test
 
 ## Usage
 
-Start Codex RPC from the installer or launch the portable Windows build:
+The installer's last page and the Start menu shortcut open the settings window. To start the app in the system tray, run the executable without arguments:
 
 ```powershell
 .\bin\codex-rich-presence.exe
@@ -45,12 +45,12 @@ The app starts in the system tray. Left-click its icon to open settings. Right-c
 <img src="docs/screenshots/tray.png" alt="Tray panel with the model, the weekly limit, pause, Hide model name and quick actions" width="320">
 
 - The header shows the current model and the Codex source (Desktop, CLI, or both), or Offline, Paused or Idle.
-- The usage block shows the most constrained limit, the plan, and when the limit resets. The line under it lists the other limits and the credits. A warning appears at 25% and at 10% left.
+- The usage block shows the most constrained limit, the plan, and when the limit resets. The line under it lists the other limits, the credits and the mode (Fast or Standard). A warning appears at 25% and at 10% left.
 - **Pause Discord presence** hides the activity for 30 minutes, 1 hour, or until you resume it.
-- **Hide model name** replaces the model and effort with `Coding` on Discord and hides the project name.
+- **Hide model name** replaces the model, effort and speed with `Coding` on Discord and hides the project name.
 - **Open Codex** starts Codex Desktop. **Open Codex CLI** opens Command Prompt in your home folder and runs `codex`. **Settings…** also opens with `Ctrl+,`.
 - The bottom line shows the Discord connection, with **Reconnect** or **Resume** when one is needed.
-- The panel docks 12 px from the taskbar, also when the icon is in the hidden-icons flyout. `Escape` or a click elsewhere closes it.
+- The panel docks 12 px from the taskbar, or next to the hidden-icons flyout when the icon is in it. `Escape` or a click elsewhere closes it.
 - The tray icon turns grey when Codex is off and shows a dot when the presence is paused or a limit is low.
 
 ### Settings

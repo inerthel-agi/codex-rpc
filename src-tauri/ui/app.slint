@@ -1,6 +1,6 @@
 // Geist (SIL Open Font License 1.1, see fonts/OFL.txt), embedded so both platforms look the same.
 import "fonts/Geist.ttf";
-import { Theme, Icon, Pressable, Reveal, Btn, Toggle, Chip, Field, Segmented, Group, GroupTitle, Row } from "widgets.slint";
+import { Theme, Icon, Pressable, Reveal, Btn, Toggle, ToggleFace, Chip, Field, Segmented, Group, GroupTitle, Row } from "widgets.slint";
 
 export { Theme }
 
@@ -101,6 +101,8 @@ component Heading inherits VerticalLayout {
 component Hero inherits VerticalLayout {
     in property <Limit> limit;
     in property <string> plan;
+    // Owned by the parent, so rebuilding the list does not replay the fill.
+    in property <bool> grown: true;
     spacing: 8px;
     HorizontalLayout {
         spacing: 6px;
@@ -114,10 +116,15 @@ component Hero inherits VerticalLayout {
         VerticalLayout {
             alignment: end;
             padding-bottom: 5px;
+            horizontal-stretch: 1;
+            min-width: 0;
             Text {
                 text: root.limit.caption;
                 color: Theme.muted;
                 font-size: 13px;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0;
             }
         }
 
@@ -145,7 +152,6 @@ component Hero inherits VerticalLayout {
 
     bar := Rectangle {
         // Fills from the left when the page opens, then follows each new reading.
-        property <bool> grown;
         height: 6px;
         border-radius: 3px;
         background: Theme.track;
@@ -154,7 +160,7 @@ component Hero inherits VerticalLayout {
         accessible-value: root.limit.figure;
         Rectangle {
             x: 0;
-            width: bar.grown ? parent.width * root.limit.percent : 0;
+            width: root.grown ? parent.width * root.limit.percent : 0;
             border-radius: 3px;
             background: root.limit.level == 2 ? Theme.danger : root.limit.level == 1 ? Theme.warn : Theme.accent;
             animate width {
@@ -162,14 +168,6 @@ component Hero inherits VerticalLayout {
                 easing: ease-out;
             }
             animate background { duration: Theme.slow; }
-        }
-
-        Timer {
-            interval: 120ms;
-            running: !bar.grown;
-            triggered => {
-                bar.grown = true;
-            }
         }
     }
 
@@ -459,6 +457,12 @@ component DiscordCard inherits Rectangle {
                     color: Theme.text;
                     font-size: 13.5px;
                     font-weight: 500;
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }
@@ -524,54 +528,62 @@ component PresencePage inherits VerticalLayout {
                 }
             }
 
-            HorizontalLayout {
+            VerticalLayout {
                 spacing: 6px;
                 alignment: start;
-                if !App.pro: Chip {
-                    text: "5 hours";
-                    checked <=> App.show-5h;
-                    clicked => {
-                        App.changed();
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    if !App.pro: Chip {
+                        text: "5 hours";
+                        checked <=> App.show-5h;
+                        clicked => {
+                            App.changed();
+                        }
                     }
-                }
-                Chip {
-                    text: "Week";
-                    checked <=> App.show-week;
-                    clicked => {
-                        App.changed();
+                    Chip {
+                        text: "Week";
+                        checked <=> App.show-week;
+                        clicked => {
+                            App.changed();
+                        }
+                    }
+
+                    Chip {
+                        text: "Effort";
+                        checked <=> App.show-effort;
+                        clicked => {
+                            App.changed();
+                        }
                     }
                 }
 
-                Chip {
-                    text: "Effort";
-                    checked <=> App.show-effort;
-                    clicked => {
-                        App.changed();
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Chip {
+                        text: "Fast mode";
+                        checked <=> App.show-fast;
+                        clicked => {
+                            App.changed();
+                        }
                     }
-                }
 
-                Chip {
-                    text: "Fast mode";
-                    checked <=> App.show-fast;
-                    clicked => {
-                        App.changed();
+                    Chip {
+                        text: "Credits";
+                        checked <=> App.show-credits;
+                        clicked => {
+                            App.changed();
+                        }
                     }
-                }
 
-                Chip {
-                    text: "Credits";
-                    checked <=> App.show-credits;
-                    clicked => {
-                        App.changed();
-                    }
-                }
-
-                Chip {
-                    text: "Plan";
-                    enabled: App.has-plan;
-                    checked <=> App.show-plan;
-                    clicked => {
-                        App.changed();
+                    Chip {
+                        text: "Plan";
+                        enabled: App.has-plan;
+                        checked <=> App.show-plan;
+                        clicked => {
+                            App.changed();
+                        }
                     }
                 }
             }
@@ -586,7 +598,7 @@ component PresencePage inherits VerticalLayout {
 
         Row {
             title: "Hide model name";
-            hint: "Shows “Coding” instead of the model, effort and project.";
+            hint: "Shows “Coding” instead of the model, effort, speed and project.";
             Toggle {
                 label: "Hide model name";
                 checked <=> App.hide-model;
@@ -642,15 +654,33 @@ component PresencePage inherits VerticalLayout {
                 }
             }
 
-            HorizontalLayout {
+            // Two rows: all eight tokens do not fit in the settings window's width.
+            VerticalLayout {
                 spacing: 4px;
                 alignment: start;
-                for token in ["{model}", "{effort}", "{speed}", "{5h}", "{week}", "{credits}", "{plan}", "{project}"]: Token {
-                    text: token;
-                    clicked => {
-                        App.template = App.template == "" ? token : App.template + " " + token;
-                        App.changed();
-                        template.focus();
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+                    for token in ["{model}", "{effort}", "{speed}", "{5h}"]: Token {
+                        text: token;
+                        clicked => {
+                            App.template = App.template == "" ? token : App.template + " " + token;
+                            App.changed();
+                            template.focus();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+                    for token in ["{week}", "{credits}", "{plan}", "{project}"]: Token {
+                        text: token;
+                        clicked => {
+                            App.template = App.template == "" ? token : App.template + " " + token;
+                            App.changed();
+                            template.focus();
+                        }
                     }
                 }
             }
@@ -665,17 +695,28 @@ component UsagePage inherits VerticalLayout {
     }
 
     Group {
-        VerticalLayout {
+        hero-list := VerticalLayout {
             padding: 16px;
             spacing: 18px;
+            // Fills once when the page opens; a new model does not replay it.
+            property <bool> grown;
             for limit[i] in App.limits: Hero {
                 limit: limit;
                 plan: i == 0 ? App.plan-label : "";
+                grown: hero-list.grown;
             }
             if App.limits.length == 0: Text {
                 text: "Waiting for Codex usage…";
                 color: Theme.muted;
                 font-size: 13.5px;
+            }
+
+            Timer {
+                interval: 120ms;
+                running: !hero-list.grown;
+                triggered => {
+                    hero-list.grown = true;
+                }
             }
         }
     }
@@ -740,11 +781,15 @@ component UsagePage inherits VerticalLayout {
 
             HorizontalLayout {
                 spacing: 10px;
+                // Same sizing as the bars above, so each label sits under its bar.
                 for day in App.days: Text {
                     text: day.name;
                     color: Theme.muted;
                     font-size: 11.5px;
                     horizontal-alignment: center;
+                    min-width: 0;
+                    preferred-width: 0;
+                    horizontal-stretch: 1;
                 }
             }
 
@@ -844,7 +889,7 @@ component LinkRow inherits Rectangle {
 
 component ButtonsPage inherits VerticalLayout {
     function preset(label: string, url: string) {
-        if (App.label0 == "") {
+        if (App.label0 == "" && App.url0 == "") {
             App.label0 = label;
             App.url0 = url;
         } else {
@@ -1393,7 +1438,7 @@ component PanelItem inherits Rectangle {
         if root.switch: VerticalLayout {
             alignment: center;
             // Drawn only: the whole row takes the click.
-            Toggle {
+            ToggleFace {
                 checked: root.checked;
             }
         }
@@ -1531,19 +1576,29 @@ export component TrayPanel inherits Window {
                         }
                     }
                 }
-                VerticalLayout {
+                hero-box := VerticalLayout {
                     padding-left: 10px;
                     padding-right: 10px;
                     padding-top: 2px;
                     padding-bottom: 8px;
+                    property <bool> grown;
                     if root.has-hero: Hero {
                         limit: root.hero;
                         plan: root.plan;
+                        grown: hero-box.grown;
                     }
                     if !root.has-hero: Text {
                         text: "Waiting for Codex usage…";
                         color: Theme.muted;
                         font-size: 13.5px;
+                    }
+
+                    Timer {
+                        interval: 120ms;
+                        running: !hero-box.grown;
+                        triggered => {
+                            hero-box.grown = true;
+                        }
                     }
                 }
 
@@ -1688,6 +1743,7 @@ export component TrayPanel inherits Window {
                                     font-size: 13px;
                                     font-weight: 500;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
 
                                 Text {

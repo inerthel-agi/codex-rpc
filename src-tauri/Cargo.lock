@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "codex_rich_presence_tray"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "i-slint-backend-testing",
  "notify-rust",

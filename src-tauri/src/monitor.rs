@@ -2,7 +2,16 @@
 //! low-usage notifications, the local usage history and the update check.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 
 use crate::{AppStatus, UsageEntry};
 
@@ -11,6 +20,8 @@ const HOUR_MS: u64 = 3_600_000;
 const HISTORY_HOURS: u64 = 8 * 24;
 const UPDATE_FIRST_CHECK_MS: u64 = 30_000;
 const UPDATE_INTERVAL_MS: u64 = 24 * HOUR_MS;
+/// Wait after a check that got no answer.
+const UPDATE_RETRY_MS: u64 = 20 * 60_000;
 const RELEASES_API: &str = "https://api.github.com/repos/inerthel-agi/codex-rpc/releases/latest";
 
 /// Newer release found by the update check, if any.
@@ -217,30 +228,46 @@ fn alert_text(alert: Alert, entry: &UsageEntry, now: u64) -> (String, String) {
     }
 }
 
+/// Codex's two usage sources can date the same reset a little apart.
+const RESET_JITTER_MS: u64 = 10 * 60_000;
+/// Largest rise that is still a stale reading when no reset time tells.
+const STALE_RISE: f64 = 10.0;
+
 /// Weekly-limit percentage consumed per UTC hour; the UI groups hours into local days.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct History {
     pub(crate) hours: BTreeMap<u64, f64>,
     pub(crate) last_week: Option<f64>,
+    /// When the week of `last_week` ends; missing in older files.
+    #[serde(default)]
+    pub(crate) last_week_resets_at_ms: Option<u64>,
 }
 
 impl History {
     /// Returns true when the file needs saving.
-    pub(crate) fn record(&mut self, now: u64, remaining: f64) -> bool {
+    pub(crate) fn record(&mut self, now: u64, remaining: f64, resets_at_ms: Option<u64>) -> bool {
         let hour = now / HOUR_MS;
-        let mut baseline = remaining;
-        if let Some(previous) = self.last_week {
-            if remaining < previous {
+        let previous = self.last_week.unwrap_or(remaining);
+        let mut changed = self.last_week.is_none();
+        let week = self.last_week_resets_at_ms.zip(resets_at_ms);
+        // Another week, or another account: a new baseline, with nothing to compare it to.
+        let other_week = week.is_some_and(|(old, new)| old.abs_diff(new) > RESET_JITTER_MS);
+        // Within a week the limit only goes down. A rise without a reset is a stale
+        // reading from the other source; keeping the old baseline stops the next
+        // fresh reading from being counted twice.
+        let stale = !other_week
+            && remaining > previous
+            && (week.is_some() || (remaining < 99.0 && remaining - previous <= STALE_RISE));
+        if !stale {
+            if remaining < previous && !other_week {
                 *self.hours.entry(hour).or_insert(0.0) += previous - remaining;
-            } else if remaining < 99.0 && remaining - previous < 50.0 {
-                // Within a week the limit only goes down. A small rise is a stale
-                // reading from the other source; keeping the old baseline stops the
-                // next fresh reading from being counted twice.
-                baseline = previous;
             }
+            changed |= other_week
+                || remaining != previous
+                || (self.last_week_resets_at_ms.is_none() && resets_at_ms.is_some());
+            self.last_week = Some(remaining);
+            self.last_week_resets_at_ms = resets_at_ms.or(self.last_week_resets_at_ms);
         }
-        let changed = self.last_week != Some(baseline);
-        self.last_week = Some(baseline);
         let oldest = hour.saturating_sub(HISTORY_HOURS);
         self.hours.retain(|hour, _| *hour >= oldest);
         changed
@@ -279,7 +306,8 @@ pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
     parse(latest) > parse(current)
 }
 
-fn fetch_latest_version() -> Option<String> {
+/// The newer release, None when this one is up to date, or an error when GitHub gave no answer.
+fn fetch_newer_version() -> Result<Option<String>, ()> {
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
@@ -301,21 +329,25 @@ fn fetch_latest_version() -> Option<String> {
             RELEASES_API,
         ])
         .output()
-        .ok()?;
+        .map_err(|_| ())?;
     if !output.status.success() {
-        return None;
+        return Err(());
     }
-    let body: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let tag = body.get("tag_name")?.as_str()?.trim_start_matches('v');
+    newer_release(&output.stdout, env!("CARGO_PKG_VERSION"))
+}
+
+fn newer_release(body: &[u8], current: &str) -> Result<Option<String>, ()> {
+    let body: serde_json::Value = serde_json::from_slice(body).map_err(|_| ())?;
+    let tag = body["tag_name"].as_str().ok_or(())?.trim_start_matches('v');
     let valid = !tag.is_empty()
         && tag.len() <= 16
         && tag.chars().all(|ch| ch.is_ascii_digit() || ch == '.');
-    valid.then(|| tag.to_string())
+    Ok((valid && is_newer(tag, current)).then(|| tag.to_string()))
 }
 
 /// `base_icon` is the tray icon as RGBA pixels with its width and height.
-pub(crate) fn spawn(base_icon: Option<(Vec<u8>, u32, u32)>) {
-    std::thread::spawn(move || run(base_icon));
+pub(crate) fn spawn(base_icon: Option<(Vec<u8>, u32, u32)>, stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || run(base_icon, &stop));
 }
 
 /// The tray lives on the event-loop thread; this hands it an update from here.
@@ -323,15 +355,15 @@ fn update_tray(update: impl FnOnce() + Send + 'static) {
     let _ = slint::invoke_from_event_loop(update);
 }
 
-fn run(base_icon: Option<(Vec<u8>, u32, u32)>) {
+fn run(base_icon: Option<(Vec<u8>, u32, u32)>, stop: &AtomicBool) {
     let started = crate::now_ms();
     let mut last_visual = None;
     let mut last_tooltip = String::new();
     let mut alerts: BTreeMap<String, AlertState> = BTreeMap::new();
     let mut history = load_history();
-    let mut next_update_check = started + UPDATE_FIRST_CHECK_MS;
+    let next_update_check = Arc::new(AtomicU64::new(started + UPDATE_FIRST_CHECK_MS));
 
-    loop {
+    while !stop.load(Ordering::SeqCst) {
         let now = crate::now_ms();
         let status = crate::parse_status_line(&crate::read_status_line());
         let settings = crate::read_settings().unwrap_or_default();
@@ -365,21 +397,23 @@ fn run(base_icon: Option<(Vec<u8>, u32, u32)>) {
                 let (title, body) = alert_text(alert, entry, now);
                 crate::notify(&title, &body);
             }
-            if entry.label == "Week" && history.record(now, entry.percent) {
+            if entry.label == "Week" && history.record(now, entry.percent, entry.resets_at_ms) {
                 save_history(&history);
             }
         }
 
         if !settings.check_updates {
             set_latest_version(None);
-        } else if now >= next_update_check {
-            next_update_check = now + UPDATE_INTERVAL_MS;
+        } else if now >= next_update_check.load(Ordering::SeqCst) {
+            next_update_check.store(now + UPDATE_INTERVAL_MS, Ordering::SeqCst);
             // curl can take up to 10 s; keep the tray icon and alerts responsive meanwhile.
-            std::thread::spawn(|| {
-                set_latest_version(
-                    fetch_latest_version()
-                        .filter(|latest| is_newer(latest, env!("CARGO_PKG_VERSION"))),
-                );
+            let next_update_check = Arc::clone(&next_update_check);
+            std::thread::spawn(move || match fetch_newer_version() {
+                Ok(version) => set_latest_version(version),
+                // Offline is not "up to date": keep the last answer and ask again soon.
+                Err(()) => {
+                    next_update_check.store(crate::now_ms() + UPDATE_RETRY_MS, Ordering::SeqCst)
+                }
             });
         }
 
@@ -471,7 +505,7 @@ mod tests {
     fn history_ignores_stale_readings_and_survives_a_round_trip() {
         let mut history = History::default();
         for value in [50.0, 45.0, 48.0, 45.0, 48.0, 40.0] {
-            history.record(0, value);
+            history.record(0, value, None);
         }
         assert_eq!(history.hours.get(&0), Some(&10.0));
         let json = serde_json::to_string(&history).unwrap();
@@ -488,16 +522,61 @@ mod tests {
     #[test]
     fn history_counts_only_decreases_and_prunes_old_hours() {
         let mut history = History::default();
-        assert!(history.record(0, 100.0));
-        assert!(history.record(HOUR_MS / 2, 97.0));
-        assert!(history.record(HOUR_MS, 100.0));
-        assert!(!history.record(HOUR_MS, 100.0));
-        assert!(history.record(HOUR_MS * 2, 90.0));
+        assert!(history.record(0, 100.0, None));
+        assert!(history.record(HOUR_MS / 2, 97.0, None));
+        assert!(history.record(HOUR_MS, 100.0, None));
+        assert!(!history.record(HOUR_MS, 100.0, None));
+        assert!(history.record(HOUR_MS * 2, 90.0, None));
         assert_eq!(history.hours.get(&0), Some(&3.0));
         assert_eq!(history.hours.get(&1), None);
         assert_eq!(history.hours.get(&2), Some(&10.0));
-        history.record(HOUR_MS * (HISTORY_HOURS + 1), 80.0);
+        history.record(HOUR_MS * (HISTORY_HOURS + 1), 80.0, None);
         assert!(!history.hours.contains_key(&0));
+    }
+
+    #[test]
+    fn history_tells_a_reset_from_a_stale_reading() {
+        const WEEK_MS: u64 = 7 * 24 * HOUR_MS;
+        let end = Some(WEEK_MS);
+        let next_end = Some(2 * WEEK_MS);
+        // Files written before the reset time was stored still load.
+        let mut history: History =
+            serde_json::from_str(r#"{"hours":{"0":10.0},"last_week":40.0}"#).unwrap();
+        assert!(history.record(0, 40.0, end));
+        assert_eq!(history.last_week_resets_at_ms, end);
+        assert!(!history.record(0, 40.0, end));
+        // Same week, dated a minute apart: a rise is stale, however large.
+        assert!(!history.record(0, 60.0, Some(WEEK_MS + 60_000)));
+        assert!(history.record(0, 38.0, end));
+        assert_eq!(history.hours.get(&0), Some(&12.0));
+        // A new week that is already used in part when first seen: only a small rise.
+        assert!(history.record(HOUR_MS, 45.0, next_end));
+        assert!(history.record(HOUR_MS, 40.0, next_end));
+        assert_eq!(history.hours.get(&1), Some(&5.0));
+        // Another account, whose week ends sooner: a new baseline, not usage.
+        assert!(history.record(HOUR_MS, 30.0, end));
+        assert_eq!(history.hours.get(&1), Some(&5.0));
+        assert!(history.record(HOUR_MS, 28.0, end));
+        assert_eq!(history.hours.get(&1), Some(&7.0));
+        // Without reset times, only a rise of more than 10 points is a reset.
+        let mut undated = History::default();
+        for value in [40.0, 50.0, 40.0, 55.0, 50.0] {
+            undated.record(0, value, None);
+        }
+        assert_eq!(undated.hours.get(&0), Some(&5.0));
+    }
+
+    #[test]
+    fn update_check_tells_no_answer_from_up_to_date() {
+        let release = |body: &str| newer_release(body.as_bytes(), "0.6.1");
+        assert_eq!(
+            release(r#"{"tag_name":"v0.7.0"}"#),
+            Ok(Some("0.7.0".into()))
+        );
+        assert_eq!(release(r#"{"tag_name":"v0.6.1"}"#), Ok(None));
+        assert_eq!(release(r#"{"tag_name":"nightly"}"#), Ok(None));
+        assert_eq!(release(r#"{"message":"API rate limit exceeded"}"#), Err(()));
+        assert_eq!(release("<html>"), Err(()));
     }
 
     #[test]

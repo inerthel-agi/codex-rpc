@@ -23,13 +23,28 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(windows)]
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::ERROR_FILE_NOT_FOUND,
+        System::Registry::{
+            RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER,
+            REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
+        },
+    },
+};
 
 /// Notification identity on Windows.
 const APP_ID: &str = "io.github.inerthel-agi.codex-rich-presence";
 #[cfg(windows)]
-const RUN_REGISTRY_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_REGISTRY_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+/// Where Windows keeps the on/off switch that Task Manager and Settings show for a Run value.
 #[cfg(windows)]
-const RUN_REGISTRY_NAME: &str = "CodexRichPresence";
+const APPROVED_REGISTRY_KEY: PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+#[cfg(windows)]
+const RUN_REGISTRY_NAME: PCWSTR = w!("CodexRichPresence");
 
 /// Structured view of the `state|model|usage|discord|plan|presence|resets|since`
 /// line written by the daemon.
@@ -390,53 +405,92 @@ fn startup_menu_label() -> &'static str {
 
 #[cfg(windows)]
 fn startup_enabled() -> bool {
-    reg_command()
-        .args(["query", RUN_REGISTRY_KEY, "/v", RUN_REGISTRY_NAME])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let command = read_startup_value(RUN_REGISTRY_KEY, RRF_RT_REG_SZ).map(|bytes| {
+        let units = bytes.as_chunks::<2>().0.iter();
+        let units: Vec<u16> = units.map(|pair| u16::from_le_bytes(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    });
+    let approved = read_startup_value(APPROVED_REGISTRY_KEY, RRF_RT_REG_BINARY);
+    command.is_some_and(|command| command_runs(&command, &exe))
+        && !approved.is_some_and(|flags| startup_disabled(&flags))
+}
+
+/// Whether a Run value, `"<exe>" <arguments>` or a bare path, starts `exe`.
+#[cfg(windows)]
+fn command_runs(command: &str, exe: &Path) -> bool {
+    let command = command.trim_end_matches('\0').trim();
+    let path = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next().unwrap_or(quoted),
+        None => command,
+    };
+    path.to_lowercase() == exe.to_string_lossy().to_lowercase()
+}
+
+/// Windows sets the low bit of a StartupApproved value's first byte when the user turns it off.
+#[cfg(windows)]
+fn startup_disabled(approved: &[u8]) -> bool {
+    approved.first().is_some_and(|flags| flags & 1 == 1)
+}
+
+/// The app's value under one of the startup keys; None when it is missing or of another type.
+#[cfg(windows)]
+fn read_startup_value(key: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
+    // Room for the longest path Windows accepts.
+    let mut data = vec![0u8; 64 * 1024];
+    let mut size = data.len() as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            RUN_REGISTRY_NAME,
+            kind,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    data.truncate(size as usize);
+    Some(data)
+}
+
+/// Deleting a value that is not there is a success.
+#[cfg(windows)]
+fn delete_startup_value(key: PCWSTR) -> Result<(), String> {
+    let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, RUN_REGISTRY_NAME) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    status.ok().map_err(|err| err.to_string())
 }
 
 #[cfg(windows)]
 fn set_startup_enabled(enabled: bool) -> Result<(), String> {
-    let mut command = reg_command();
-    if enabled {
-        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        let startup_command = format!("\"{}\"", exe.to_string_lossy());
-        command.args([
-            "add",
+    if !enabled {
+        return delete_startup_value(RUN_REGISTRY_KEY);
+    }
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let command: Vec<u16> = format!("\"{}\"\0", exe.to_string_lossy())
+        .encode_utf16()
+        .collect();
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
             RUN_REGISTRY_KEY,
-            "/v",
             RUN_REGISTRY_NAME,
-            "/t",
-            "REG_SZ",
-            "/d",
-            &startup_command,
-            "/f",
-        ]);
-    } else {
-        command.args(["delete", RUN_REGISTRY_KEY, "/v", RUN_REGISTRY_NAME, "/f"]);
+            REG_SZ.0,
+            Some(command.as_ptr().cast()),
+            size_of_val(command.as_slice()) as u32,
+        )
     }
-
-    let status = command.status().map_err(|err| err.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("reg.exe exited with {status}"))
-    }
-}
-
-#[cfg(windows)]
-fn reg_command() -> std::process::Command {
-    use std::ffi::OsString;
-    use std::os::windows::process::CommandExt;
-
-    let system_root =
-        std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    let reg_path = Path::new(&system_root).join("System32").join("reg.exe");
-    let mut command = std::process::Command::new(reg_path);
-    command.creation_flags(0x08000000);
-    command
+    .ok()
+    .map_err(|err| err.to_string())?;
+    // Turned off in Task Manager, the value above would still be ignored.
+    delete_startup_value(APPROVED_REGISTRY_KEY)
 }
 
 // ---------- Tray ----------
@@ -480,9 +534,10 @@ fn resume() {
 }
 
 fn set_hide_model(enabled: bool) {
-    if let Ok(settings) = update_settings(|settings| settings.hide_model = enabled) {
-        tray_changed(&settings);
-    }
+    let Ok(settings) = update_settings(|settings| settings.hide_model = enabled) else {
+        return;
+    };
+    tray_changed(&settings);
     // An open settings window shows the same switch.
     with_settings(|ui| {
         ui.settings.hide_model = enabled;
@@ -514,9 +569,10 @@ fn apply_theme(theme: &Theme) {
 /// Gives the window's title bar and border the theme's colours (title bar colour
 /// needs Windows 11; Windows 10 only switches it between light and dark), so
 /// the frame matches the app instead of the Windows theme.
-/// Returns the colours applied, to repaint only when the theme changes.
+/// Returns the colours applied, to repaint only when the theme changes; None
+/// when the real window does not exist yet.
 #[cfg(windows)]
-fn paint_frame(window: &slint::Window, theme: &Theme) -> [slint::Color; 3] {
+fn paint_frame(window: &slint::Window, theme: &Theme) -> Option<[slint::Color; 3]> {
     use slint::winit_030::winit::{platform::windows::WindowExtWindows, window::Theme as Frame};
     use slint::winit_030::{winit::platform::windows::Color, WinitWindowAccessor};
     let colors = [theme.get_panel(), theme.get_text(), theme.get_frame()];
@@ -529,8 +585,8 @@ fn paint_frame(window: &slint::Window, theme: &Theme) -> [slint::Color; 3] {
         frame.set_title_text_color(rgb(colors[1]));
         frame.set_border_color(Some(rgb(colors[2])));
         hide_caption(frame);
-    });
-    colors
+        colors
+    })
 }
 
 /// Leaves the title bar empty: the sidebar already shows the name and the logo.
@@ -735,15 +791,18 @@ impl SettingsUi {
         if !self.dirty {
             return;
         }
-        self.dirty = false;
         match save_settings(self.settings.clone()) {
-            Ok(()) => self.message(
-                &format!(
-                    "Saved · {}",
-                    view::local_clock(now_ms(), view::local_offset_ms())
-                ),
-                true,
-            ),
+            Ok(()) => {
+                self.dirty = false;
+                self.message(
+                    &format!(
+                        "Saved · {}",
+                        view::local_clock(now_ms(), view::local_offset_ms())
+                    ),
+                    true,
+                );
+            }
+            // Still dirty: the next edit or closing the window tries again.
             Err(error) => self.message(&format!("Could not save: {error}"), false),
         }
     }
@@ -752,7 +811,9 @@ impl SettingsUi {
         let theme = self.window.global::<Theme>();
         let wanted = [theme.get_panel(), theme.get_text(), theme.get_frame()];
         if self.frame != Some(wanted) {
-            self.frame = Some(paint_frame(self.window.window(), &theme));
+            if let Some(applied) = paint_frame(self.window.window(), &theme) {
+                self.frame = Some(applied);
+            }
         }
     }
 
@@ -778,9 +839,13 @@ impl SettingsUi {
 fn open_settings() {
     let open = SETTINGS.with(|slot| slot.borrow().as_ref().map(|ui| ui.window.clone_strong()));
     if let Some(window) = open {
-        // Showing it again is what brings an already open window to the front.
-        let _ = window.hide();
-        let _ = window.show();
+        use slint::winit_030::WinitWindowAccessor;
+        let window = window.window();
+        if !window.is_visible() {
+            let _ = window.show();
+        }
+        window.set_minimized(false);
+        window.with_winit_window(|frame| frame.focus_window());
         return;
     }
     let Ok(window) = SettingsWindow::new() else {
@@ -938,13 +1003,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let _ = fs::remove_file(&open_request);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let daemon = std::thread::spawn({
-        let stop = Arc::clone(&stop);
-        let (settings, status) = (settings_path().ok(), status_path().ok());
-        move || daemon::run(stop, settings, status)
-    });
-
     #[cfg(windows)]
     let base_icon = {
         panel::select_backend()?;
@@ -952,7 +1010,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panel::add_icon(&icon.0, icon.1, icon.2, "Codex RPC")?;
         Some(icon)
     };
-    monitor::spawn(base_icon);
+    // After the tray: an error above ends the app before the daemon has written anything.
+    let stop = Arc::new(AtomicBool::new(false));
+    let daemon = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        let (settings, status) = (settings_path().ok(), status_path().ok());
+        move || daemon::run(stop, settings, status)
+    });
+    monitor::spawn(base_icon, Arc::clone(&stop));
     // Normally the app starts quietly in the tray.
     if std::env::args().any(|arg| arg == "--settings") {
         open_settings();
@@ -968,7 +1033,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
-    slint::run_event_loop_until_quit()?;
+    let result = slint::run_event_loop_until_quit();
 
     // "Quit" can come while a change still waits for its delayed save.
     with_settings(SettingsUi::save_now);
@@ -977,7 +1042,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     panel::shutdown();
     stop.store(true, Ordering::SeqCst);
     let _ = daemon.join();
-    Ok(())
+    Ok(result?)
 }
 
 fn settings_path() -> Result<PathBuf, String> {
@@ -1019,6 +1084,36 @@ mod tests {
         let next = acquire_instance_lock(&path).unwrap().unwrap();
         drop(next);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn startup_command_must_run_this_executable() {
+        let exe = Path::new(r"C:\Apps\Codex RPC\codex-rich-presence.exe");
+        for command in [
+            r#""C:\Apps\Codex RPC\codex-rich-presence.exe""#,
+            "\"C:\\Apps\\Codex RPC\\codex-rich-presence.exe\"\0",
+            r#""c:\apps\codex rpc\CODEX-rich-presence.EXE" --settings"#,
+            r"C:\Apps\Codex RPC\codex-rich-presence.exe",
+        ] {
+            assert!(command_runs(command, exe), "{command}");
+        }
+        for command in [
+            "",
+            "\"",
+            r#""C:\Old\codex-rich-presence.exe""#,
+            r"C:\Apps\Codex RPC\codex-rich-presence.exe.bak",
+        ] {
+            assert!(!command_runs(command, exe), "{command}");
+        }
+    }
+
+    #[test]
+    fn startup_turned_off_in_task_manager_is_off() {
+        assert!(startup_disabled(&[3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(startup_disabled(&[7]));
+        assert!(!startup_disabled(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!startup_disabled(&[6]));
+        assert!(!startup_disabled(&[]));
     }
 
     /// Two form fields wired to each other's setting would save the wrong option.

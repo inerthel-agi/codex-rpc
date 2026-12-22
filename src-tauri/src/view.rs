@@ -198,6 +198,20 @@ pub(crate) fn credits_number(credits: Option<&str>) -> Option<String> {
     )
 }
 
+/// "1,234.5" -> 1234.5, "1,234" -> 1234, "12,5" -> 12.5. A comma is a thousands mark when
+/// a dot is present or it is followed by groups of three digits, otherwise a decimal mark.
+fn parse_credits(number: &str) -> Option<f64> {
+    let thousands = !number.contains('.')
+        && number.contains(',')
+        && number.split(',').skip(1).all(|group| group.len() == 3);
+    let text = if number.contains('.') || thousands {
+        number.replace(',', "")
+    } else {
+        number.replace(',', ".")
+    };
+    text.parse().ok()
+}
+
 fn drop_dangling_separators(text: &str) -> String {
     let separator = |word: &str| !word.is_empty() && word.chars().all(|ch| "·-|/•—".contains(ch));
     let mut words: Vec<&str> = Vec::new();
@@ -244,9 +258,16 @@ pub(crate) fn preview_state(status: &AppStatus, settings: &RpcSettings) -> Strin
     };
     let h5 = percent(settings.show_primary_usage && !pro, "5h");
     let week = percent(settings.show_weekly_usage, "week");
-    let credits = credits_number(status.credits.as_deref())
+    let whole_credits = credits_number(status.credits.as_deref())
         .filter(|_| settings.show_credits)
-        .unwrap_or_default();
+        .and_then(|number| parse_credits(&number))
+        .map_or(0.0, f64::round);
+    // Like daemon.rs render_state_template: a balance that rounds to 0 is left out.
+    let credits = if whole_credits > 0.0 {
+        whole_credits.to_string()
+    } else {
+        String::new()
+    };
     let plan = if settings.show_plan && !status.plan.is_empty() {
         plan_label(&status.plan)
     } else {
@@ -256,7 +277,11 @@ pub(crate) fn preview_state(status: &AppStatus, settings: &RpcSettings) -> Strin
     let template = settings.custom_state.trim();
     if !template.is_empty() {
         // Like {credits}, {plan} stays empty unless its chip is ticked (daemon.rs filter_usage).
-        let project = if settings.hide_model { "" } else { "project" };
+        let project = if settings.hide_model {
+            ""
+        } else {
+            status.project.as_str()
+        };
         let mut text = template.to_string();
         for (token, value) in [
             ("{model}", shown[0].as_str()),
@@ -292,10 +317,6 @@ pub(crate) fn preview_state(status: &AppStatus, settings: &RpcSettings) -> Strin
     } else {
         base
     };
-    let whole_credits = credits
-        .replace(',', ".")
-        .parse::<f64>()
-        .map_or(0.0, f64::round);
     let label = |prefix: &str, value: &str| {
         if value.is_empty() {
             String::new()
@@ -434,8 +455,10 @@ impl StatusView {
             dc_buttons: settings
                 .buttons
                 .iter()
-                .filter(|_| watching)
-                .map(|button| button.label.clone())
+                // Same URL rule as daemon.rs, so the preview only lists buttons Discord gets.
+                .filter(|button| watching && crate::daemon::clean_url(&button.url).is_some())
+                // Same 32-character cap as daemon.rs clean_label.
+                .map(|button| button.label.chars().take(32).collect::<String>())
                 .collect(),
         }
     }
@@ -817,5 +840,38 @@ mod tests {
             Some("1,234.5")
         );
         assert_eq!(credits_number(Some("credits none")), None);
+    }
+
+    #[test]
+    fn credits_separators_and_rounding_match_the_daemon() {
+        assert_eq!(parse_credits("1,234.5"), Some(1234.5));
+        assert_eq!(parse_credits("1,234"), Some(1234.0));
+        assert_eq!(parse_credits("12,5"), Some(12.5));
+        // A balance that rounds to 0 drops {credits} and the "credits" part.
+        let status = status("Codex: CLI|GPT-5|Usage: week 7% left / credits 0.4|Discord: x|plus");
+        let mut settings = RpcSettings::default();
+        assert_eq!(preview_state(&status, &settings), "GPT-5 - week 7%");
+        settings.custom_state = "{model} {credits}".into();
+        assert_eq!(preview_state(&status, &settings), "GPT-5");
+    }
+
+    #[test]
+    fn preview_buttons_follow_the_daemon_url_and_label_rules() {
+        let status = status("Codex: CLI|GPT-5|Usage: week 7% left|Discord: x|plus");
+        let button = |label: &str, url: &str| crate::daemon::RpcButton {
+            label: label.into(),
+            url: url.into(),
+        };
+        let settings = RpcSettings {
+            mode: "watching".into(),
+            buttons: vec![
+                button("Repo", "https://example.com"),
+                button("Bad", "javascript:alert(1)"),
+                button(&"x".repeat(40), "https://example.com/b"),
+            ],
+            ..Default::default()
+        };
+        let view = StatusView::new(&status, &settings, 0);
+        assert_eq!(view.dc_buttons, ["Repo".to_string(), "x".repeat(32)]);
     }
 }

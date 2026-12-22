@@ -2,6 +2,34 @@
 
 All notable changes to Codex RPC are documented here.
 
+## [0.6.2] - 2026-12-22
+
+### Changed
+
+- Opened from the hidden-icons flyout, the tray panel sits above the flyout instead of covering it.
+- The tray panel always shows the mode (Fast or Standard). The Fast mode option only decides what Discord shows.
+- "Start on Windows" is on only when the entry starts this copy of the app, and it follows the switch in Task Manager.
+- Codex RPC looks for Discord on all ten of its local pipes and moves on when one does not answer.
+
+### Fixed
+
+- The tray icon comes back after Explorer restarts.
+- The tray panel has the right size and place on screens with different scale factors.
+- A malformed timestamp in a Codex log no longer stops the presence.
+- An empty usage report no longer hides the last known limits, and limits read from a session file use the time of their own line.
+- Project settings in Codex's `config.toml` apply again when the path is written with escaped backslashes. Comments and a byte order mark in the file are ignored.
+- With Codex Desktop, a project change shows at once, and the project shows without a recent conversation.
+- The `codex` commands run in the background end with every process they started. A leftover one counted as a CLI session.
+- Changing the Windows clock no longer freezes the refresh intervals.
+- A settings file that is locked for a moment no longer resets the presence to the default settings, and a failed save is tried again.
+- Usage history tells a weekly reset or another account from a stale reading.
+- An update check without a connection keeps the last answer and is tried again after 20 minutes.
+- `{credits}` stays empty when the balance is zero. The Discord preview shows the real project name and leaves out buttons Discord would refuse.
+- A button link needs a host and at most 512 characters.
+- In the tray panel, each switch is one stop for the Tab key and screen readers. Long names no longer push **Resume** out of view.
+- Settings window: the profile chips and the status tokens fit on two rows, the text fields keep their text in view, and the chart labels line up with the bars.
+- Installer: an update keeps "Start on Windows" working in a new folder and removes the registry values left by the Tauri builds. The uninstaller stops with a message when the app cannot be removed.
+
 ## [0.6.1] - 2026-11-23
 
 ### Fixed

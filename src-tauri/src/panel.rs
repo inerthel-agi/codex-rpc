@@ -11,7 +11,7 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -23,9 +23,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    GetCursorPos, RegisterClassW, RegisterWindowMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    HC_ACTION, HHOOK, HWND_MESSAGE, MSLLHOOKSTRUCT, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WM_XBUTTONUP, WNDCLASSW,
+    FindWindowW, GetCursorPos, GetWindowRect, IsWindowVisible, RegisterClassW,
+    RegisterWindowMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK,
+    MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_RBUTTONUP, WM_XBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 7;
@@ -37,11 +38,17 @@ struct Icon {
     data: NOTIFYICONDATAW,
 }
 
+/// Content height, then the work area, scale and taskbar edge of the monitor.
+type Placement = (f32, (i32, i32, i32, i32), f32, u32);
+
 struct Panel {
     window: TrayPanel,
     /// Where the right-click happened, in physical screen pixels.
     cursor: (i32, i32),
-    height: f32,
+    /// The hidden-icons flyout the click came from, which the panel must not cover.
+    flyout: Option<(i32, i32, i32, i32)>,
+    /// What the window was last placed for.
+    placed: Option<Placement>,
     shown: Option<view::PanelView>,
     _tick: slint::Timer,
     _click_away: Option<ClickAway>,
@@ -154,32 +161,44 @@ pub(crate) fn add_icon(
             ..Default::default()
         };
         RegisterClassW(&class);
-        // A message-only window: it only receives the icon's mouse events.
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+        let icon = icon_handle(rgba, width, height)?;
+        // Never shown, but top-level: a message-only window would miss the
+        // "TaskbarCreated" broadcast.
+        let hwnd = match CreateWindowExW(
+            WS_EX_TOOLWINDOW,
             w!("CodexRpcTray"),
             PCWSTR::null(),
-            WINDOW_STYLE(0),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(instance.into()),
             None,
-        )?;
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                let _ = DestroyIcon(icon);
+                return Err(error);
+            }
+        };
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY,
-            hIcon: icon_handle(rgba, width, height)?,
+            hIcon: icon,
             ..Default::default()
         };
         write_tip(&mut data, tip);
-        Shell_NotifyIconW(NIM_ADD, &data).ok()?;
+        if let Err(error) = Shell_NotifyIconW(NIM_ADD, &data).ok() {
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyIcon(icon);
+            return Err(error);
+        }
         ICON.with(|slot| *slot.borrow_mut() = Some(Icon { hwnd, data }));
     }
     Ok(())
@@ -189,26 +208,35 @@ pub(crate) fn set_icon(rgba: &[u8], width: u32, height: u32) {
     let Ok(handle) = icon_handle(rgba, width, height) else {
         return;
     };
-    ICON.with(|slot| {
-        if let Some(icon) = slot.borrow_mut().as_mut() {
+    // The shell can call `window_proc` back, which reads ICON: never borrow it across a shell call.
+    let changed = ICON.with(|slot| {
+        slot.borrow_mut().as_mut().map(|icon| {
             let old = std::mem::replace(&mut icon.data.hIcon, handle);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &icon.data);
-                let _ = DestroyIcon(old);
-            }
-        }
+            (icon.data, old)
+        })
     });
+    unsafe {
+        let unused = match changed {
+            Some((data, old)) => {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                old
+            }
+            None => handle,
+        };
+        let _ = DestroyIcon(unused);
+    }
 }
 
 pub(crate) fn set_tip(tip: &str) {
-    ICON.with(|slot| {
-        if let Some(icon) = slot.borrow_mut().as_mut() {
+    let changed = ICON.with(|slot| {
+        slot.borrow_mut().as_mut().map(|icon| {
             write_tip(&mut icon.data, tip);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &icon.data);
-            }
-        }
+            icon.data
+        })
     });
+    if let Some(data) = changed {
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
 }
 
 pub(crate) fn shutdown() {
@@ -236,6 +264,17 @@ fn icon_handle(
     width: u32,
     height: u32,
 ) -> windows::core::Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    // CreateIcon reads as many bytes as the size announces.
+    let (Ok(columns @ 1..), Ok(rows @ 1..), true) = (
+        i32::try_from(width),
+        i32::try_from(height),
+        bytes == Some(rgba.len()),
+    ) else {
+        return Err(E_INVALIDARG.into());
+    };
     let bgra: Vec<u8> = rgba
         .as_chunks::<4>()
         .0
@@ -244,17 +283,7 @@ fn icon_handle(
         .collect();
     // The alpha channel draws the shape; the AND mask (1 bit per pixel, rows padded to 16 bits) stays clear.
     let mask = vec![0u8; width.div_ceil(16) as usize * 2 * height as usize];
-    unsafe {
-        CreateIcon(
-            None,
-            width as i32,
-            height as i32,
-            1,
-            32,
-            mask.as_ptr(),
-            bgra.as_ptr(),
-        )
-    }
+    unsafe { CreateIcon(None, columns, rows, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
 }
 
 fn taskbar_created() -> u32 {
@@ -283,13 +312,17 @@ unsafe extern "system" fn window_proc(
         }
         return LRESULT(0);
     }
-    if msg == taskbar_created() {
+    // 0 means the message could not be registered; it is also WM_NULL.
+    if msg != 0 && msg == taskbar_created() {
         // Explorer restarted and forgot the icon.
-        ICON.with(|slot| {
-            if let Some(icon) = slot.borrow().as_ref() {
-                let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &icon.data) };
-            }
-        });
+        if let Some(data) = ICON.with(|slot| slot.borrow().as_ref().map(|icon| icon.data)) {
+            let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_CLOSE {
+        // `taskkill` without /F: destroying only this window would leave the app without an icon.
+        crate::quit();
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -331,7 +364,8 @@ fn open(cursor: (i32, i32)) {
     let mut panel = Panel {
         window,
         cursor,
-        height: 0.0,
+        flyout: hidden_icons_flyout(cursor),
+        placed: None,
         shown: None,
         _tick: tick,
         _click_away: None,
@@ -350,6 +384,14 @@ fn open(cursor: (i32, i32)) {
             return;
         };
         if let Ok(frame) = window.window().winit_window().await {
+            // The size set before the window existed was scaled for the monitor it was
+            // created on, which can have another DPI than the one it opens on.
+            PANEL.with(|slot| {
+                if let Some(panel) = slot.borrow_mut().as_mut() {
+                    panel.placed = None;
+                    panel.place();
+                }
+            });
             crate::paint_frame(window.window(), &window.global::<Theme>());
             frame.focus_window();
         }
@@ -480,18 +522,26 @@ impl Panel {
     /// Sizes the window to its content and anchors it next to the tray icon.
     fn place(&mut self) {
         let height = self.window.get_wanted_height();
-        if height == self.height {
+        let (work, scale, edge) = monitor_work_area(self.cursor);
+        let wanted = Some((height, work, scale, edge));
+        if self.placed == wanted {
             return;
         }
-        self.height = height;
-        let (work, scale, edge) = monitor_work_area(self.cursor);
+        self.placed = wanted;
         // 12px off the taskbar and the screen edges, like Windows 11's own flyouts.
         let margin = (12.0 * scale).round() as i32;
         let size = (
             (PANEL_WIDTH * scale).round() as i32,
             (height * scale).round() as i32,
         );
-        let (x, y) = panel_position(self.cursor, size, work, margin, edge);
+        let (anchor, area) = match self.flyout {
+            Some(flyout) => (
+                ((flyout.0 + flyout.2) / 2, (flyout.1 + flyout.3) / 2),
+                area_beside(flyout, work, edge),
+            ),
+            None => (self.cursor, work),
+        };
+        let (x, y) = panel_position(anchor, size, area, margin, edge);
         let window = self.window.window();
         window.set_size(slint::PhysicalSize::new(size.0 as u32, size.1 as u32));
         window.set_position(slint::PhysicalPosition::new(x, y));
@@ -539,11 +589,41 @@ fn monitor_work_area(point: (i32, i32)) -> ((i32, i32, i32, i32), f32, u32) {
     }
 }
 
+/// The open hidden-icons flyout (left, top, right, bottom), if `cursor` is on it.
+fn hidden_icons_flyout(cursor: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    // Windows 11, then Windows 10.
+    [
+        w!("TopLevelWindowForOverflowXamlIsland"),
+        w!("NotifyIconOverflowWindow"),
+    ]
+    .into_iter()
+    .find_map(|class| unsafe {
+        let window = FindWindowW(class, None).ok()?;
+        let mut rect = RECT::default();
+        GetWindowRect(window, &mut rect).ok()?;
+        let rect = (rect.left, rect.top, rect.right, rect.bottom);
+        (IsWindowVisible(window).as_bool() && rect_contains(rect, cursor)).then_some(rect)
+    })
+}
+
+/// The part of the `work` area left free by a `flyout` docked to the taskbar's `edge`.
+fn area_beside(
+    flyout: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    edge: u32,
+) -> (i32, i32, i32, i32) {
+    let (left, top, right, bottom) = work;
+    match edge {
+        0 => (left.max(flyout.2), top, right, bottom),
+        1 => (left, top.max(flyout.3), right, bottom),
+        2 => (left, top, right.min(flyout.0), bottom),
+        _ => (left, top, right, bottom.min(flyout.1)),
+    }
+}
+
 /// Top-left corner of a panel of `size` opened from a tray click at `cursor`.
 /// It docks `margin` away from the taskbar's `edge` and is centred on the
-/// cursor along it. The cursor's distance from the taskbar is ignored: an icon
-/// in the hidden-icons flyout sits well above the taskbar, and anchoring to
-/// it would leave the panel hanging in mid-screen.
+/// cursor along it. The cursor's distance from the taskbar is ignored.
 fn panel_position(
     cursor: (i32, i32),
     size: (i32, i32),
@@ -576,7 +656,7 @@ mod tests {
             panel_position((1500, 1060), size, (0, 0, 1920, 1032), 12, 3),
             (1260, 420)
         );
-        // Icon in the hidden-icons flyout, 150px above the taskbar: still docked.
+        // A click 150px above the taskbar: still docked.
         assert_eq!(
             panel_position((1800, 880), size, (0, 0, 1920, 1032), 12, 3),
             (1428, 420)
@@ -603,6 +683,19 @@ mod tests {
     }
 
     #[test]
+    fn panel_stacks_on_the_hidden_icons_flyout() {
+        let (work, size) = ((0, 0, 2560, 1440), (320, 450));
+        let flyout = (1254, 1241, 1488, 1395);
+        let area = area_beside(flyout, work, 3);
+        // 12px above the flyout and centred on it.
+        assert_eq!(panel_position((1371, 1318), size, area, 12, 3), (1211, 779));
+        // The other taskbar edges push the panel the other ways.
+        assert_eq!(area_beside((60, 900, 200, 1000), work, 0).0, 200);
+        assert_eq!(area_beside((1254, 48, 1488, 200), work, 1).1, 200);
+        assert_eq!(area_beside((2360, 900, 2500, 1000), work, 2).2, 2360);
+    }
+
+    #[test]
     fn a_click_outside_the_panel_is_told_apart_from_one_inside() {
         let rect = (1260, 420, 1740, 1020);
         assert!(rect_contains(rect, (1260, 420)));
@@ -612,6 +705,19 @@ mod tests {
         assert!(!rect_contains(rect, (1500, 1020)));
         assert!(!rect_contains(rect, (1259, 700)));
         assert!(!rect_contains(rect, (30, 1430)));
+    }
+
+    #[test]
+    fn icon_size_must_match_its_pixels() {
+        let pixels = [0u8; 16];
+        let icon = icon_handle(&pixels, 2, 2).unwrap();
+        unsafe { DestroyIcon(icon) }.unwrap();
+        for (width, height) in [(0, 2), (2, 0), (0, 0), (2, 3), (4, 2), (1, 1)] {
+            assert!(icon_handle(&pixels, width, height).is_err());
+        }
+        assert!(icon_handle(&[], 0, 0).is_err());
+        assert!(icon_handle(&pixels, u32::MAX, u32::MAX).is_err());
+        assert!(icon_handle(&pixels, 1 << 31, 1 << 31).is_err());
     }
 
     #[test]

@@ -19,7 +19,9 @@ Name "${PRODUCT}"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\${PRODUCT}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
-VIProductVersion "${VERSION}.0"
+; VIProductVersion takes X.Y.Z.W only: drop any pre-release suffix such as -beta.1.
+!searchparse "${VERSION}-" "" VI_VERSION "-"
+VIProductVersion "${VI_VERSION}.0"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "FileDescription" "${PRODUCT} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
@@ -40,7 +42,7 @@ VIAddVersionKey "LegalCopyright" "Inerthel, MIT license"
 
 ; The running app keeps its executable locked.
 !macro StopApp
-  nsExec::Exec 'taskkill /F /IM "${EXE}"'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${EXE}"'
   Pop $0
   Sleep 500
 !macroend
@@ -66,12 +68,33 @@ Section "Install"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  ; Values and keys left by the Tauri builds (0.5.1 and older).
+  DeleteRegValue HKCU "${UNINSTALL_KEY}" "EstimatedSize"
+  DeleteRegValue HKCU "${UNINSTALL_KEY}" "MainBinaryName"
+  DeleteRegKey HKCU "Software\github\Codex RPC"
+  DeleteRegKey /ifempty HKCU "Software\github"
+  ; Start with Windows points at the folder this install uses.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CodexRichPresence"
+  StrCmp $0 "" +2 0
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CodexRichPresence" '"$INSTDIR\${EXE}"'
 SectionEnd
 
 ; Settings and usage history in %LOCALAPPDATA%\codex-rich-presence are kept.
 Section "Uninstall"
   !insertmacro StopApp
+  ; A running app can hold the exe for a moment after taskkill.
+  StrCpy $0 0
+retry:
   Delete "$INSTDIR\${EXE}"
+  IfFileExists "$INSTDIR\${EXE}" 0 removed
+  IntOp $0 $0 + 1
+  Sleep 500
+  IntCmp $0 5 0 retry 0
+  ; Keep uninstall.exe and the uninstall key, so the uninstall can run again.
+  IfSilent +2 0
+  MessageBox MB_OK|MB_ICONEXCLAMATION "${PRODUCT} is still running and could not be removed. Close it, then run the uninstaller again."
+  Abort
+removed:
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${PRODUCT}.lnk"
